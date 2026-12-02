@@ -450,8 +450,12 @@ source_set("electron_lib") {
     "//device/bluetooth",
     "//device/bluetooth/public/cpp",
     "//gin",
+    "//gpu",
+    "//media",
+    "//media/capture:capture_lib",
     "//media/capture/mojom:video_capture",
     "//media/mojo/mojom",
+    "//mojo/public/cpp/bindings",
     "//net:extras",
     "//net:net_resources",
     "//printing/buildflags",
@@ -459,6 +463,7 @@ source_set("electron_lib") {
     "//services/device/public/cpp/hid",
     "//services/device/public/mojom",
     "//services/proxy_resolver:lib",
+    "//services/video_capture/public/mojom",
     "//services/video_capture/public/mojom:constants",
     "//services/viz/privileged/mojom/compositing",
     "//skia",
@@ -475,6 +480,7 @@ source_set("electron_lib") {
     "//third_party/zlib/google:zip",
     "//ui/base/idle",
     "//ui/events:dom_keycode_converter",
+    "//ui/gfx",
     "//ui/gl",
     "//ui/native_theme",
     "//ui/shell_dialogs",
@@ -555,6 +561,8 @@ source_set("electron_lib") {
     frameworks = [
       "AVFoundation.framework",
       "Carbon.framework",
+      "CoreFoundation.framework",
+      "IOSurface.framework",
       "LocalAuthentication.framework",
       "QuartzCore.framework",
       "Quartz.framework",
@@ -1319,6 +1327,7 @@ if (is_mac) {
     if (is_linux) {
       ldflags = [
         "-pie",
+        "-Wl,--export-dynamic-symbol=electron_external_video_*",
 
         # Required for exporting all symbols of libuv.
         "-Wl,--whole-archive",
@@ -1451,9 +1460,15 @@ group("licenses") {
   ]
 }
 
+copy("electron_external_video_header") {
+  sources = [ "shell/browser/external_video/electron_external_video.h" ]
+  outputs = [ "$root_build_dir/{{source_file_part}}" ]
+}
+
 dist_zip("electron_dist_zip") {
   data_deps = [
     ":electron_app",
+    ":electron_external_video_header",
     ":electron_version_file",
     ":licenses",
   ]
