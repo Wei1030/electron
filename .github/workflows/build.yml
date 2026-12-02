@@ -585,17 +585,19 @@ jobs:
           fetch-depth: 50
           fetch-tags: true
 
-      - name: Download macOS 13.0 SDK
+      - name: Download macOS 12.3 SDK
         run: |
           git -C src/electron pack-refs --all
           test -f src/electron/.git/packed-refs
-          # Chromium 108's bundled clang fails to parse newer macOS 14/15 SDK
-          # Foundation/Security headers; point GN at the 13.0 SDK instead.
+          # Chromium 108's mac_sdk_official_version is 12.3 (Xcode 13.4.1);
+          # MacOSX13.sdk+ deprecates sprintf() causing -Werror failures in harfbuzz.
+          mkdir -p "$RUNNER_TEMP/mac_sdk"
           curl -fsSL -o "$RUNNER_TEMP/sdk.tar.xz" \
-            https://github.com/joseluisq/macosx-sdks/releases/download/13.0/MacOSX13.0.sdk.tar.xz
-          tar -xJf "$RUNNER_TEMP/sdk.tar.xz" -C "$RUNNER_TEMP"
+            https://github.com/joseluisq/macosx-sdks/releases/download/12.3/MacOSX12.3.sdk.tar.xz
+          tar -xJf "$RUNNER_TEMP/sdk.tar.xz" -C "$RUNNER_TEMP/mac_sdk"
           rm "$RUNNER_TEMP/sdk.tar.xz"
-          sdk="$RUNNER_TEMP/MacOSX13.sdk"
+          sdk="$(dirname "$(find "$RUNNER_TEMP/mac_sdk" -maxdepth 2 -name 'SDKSettings.json' | head -n 1)")"
+          echo "Using MAC_SDK_PATH=$sdk"
           test -f "$sdk/SDKSettings.json"
           echo "MAC_SDK_PATH=$sdk" >> "$GITHUB_ENV"
 
@@ -685,6 +687,7 @@ jobs:
           use_thin_lto = false
           enable_dsyms = false
           enable_precompiled_headers = false
+          treat_warnings_as_errors = false
           mac_sdk_path = "${MAC_SDK_PATH}"
           EOF
           if [ "${{ inputs.use_sccache }}" = "true" ]; then
