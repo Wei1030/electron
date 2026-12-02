@@ -107,6 +107,18 @@ jobs:
           fetch-depth: 50
           fetch-tags: true
 
+      # electron/BUILD.gn lists .git/packed-refs as an exec_script input;
+      # actions/checkout uses git init+fetch and does not create packed-refs,
+      # causing ninja to loop 100x regenerating build.ninja.
+      - name: Ensure .git/packed-refs exists
+        shell: pwsh
+        run: |
+          git -C src/electron pack-refs --all
+          if (-not (Test-Path src\electron\.git\packed-refs)) {
+            Write-Error "src/electron/.git/packed-refs was not created!"
+            exit 1
+          }
+
       - name: Show machine info
         shell: pwsh
         run: |
@@ -347,6 +359,8 @@ jobs:
 
       - name: Place build root on larger disk
         run: |
+          git -C src/electron pack-refs --all
+          test -f src/electron/.git/packed-refs
           root_free=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
           mnt_free=$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || true)
           echo "free: / ${root_free}G, /mnt ${mnt_free:-0}G"
@@ -368,18 +382,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: depot_tools
-          key: depot-tools-${{ runner.os }}-v2
+          key: depot-tools-${{ runner.os }}-v3
 
       - name: Download depot_tools
         if: steps.cache_tools.outputs.cache-hit != 'true'
         run: |
-          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
-          touch depot_tools/.disable_auto_update
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
 
       - name: Bootstrap depot_tools
         run: |
-          ./depot_tools/ensure_bootstrap
-          test -f depot_tools/python3_bin_reldir.txt
+          rm -f "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          "$GITHUB_WORKSPACE/depot_tools/update_depot_tools"
+          touch "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          test -f "$GITHUB_WORKSPACE/depot_tools/python3_bin_reldir.txt"
 
       - name: Set up sccache
         if: inputs.use_sccache
@@ -572,6 +587,8 @@ jobs:
 
       - name: Download macOS 13.0 SDK
         run: |
+          git -C src/electron pack-refs --all
+          test -f src/electron/.git/packed-refs
           # Chromium 108's bundled clang fails to parse newer macOS 14/15 SDK
           # Foundation/Security headers; point GN at the 13.0 SDK instead.
           curl -fsSL -o "$RUNNER_TEMP/sdk.tar.xz" \
@@ -587,18 +604,19 @@ jobs:
         uses: actions/cache@v4
         with:
           path: depot_tools
-          key: depot-tools-${{ runner.os }}-${{ runner.arch }}-v2
+          key: depot-tools-${{ runner.os }}-${{ runner.arch }}-v3
 
       - name: Download depot_tools
         if: steps.cache_tools.outputs.cache-hit != 'true'
         run: |
-          git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
-          touch depot_tools/.disable_auto_update
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
 
       - name: Bootstrap depot_tools
         run: |
-          ./depot_tools/ensure_bootstrap
-          test -f depot_tools/python3_bin_reldir.txt
+          rm -f "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          "$GITHUB_WORKSPACE/depot_tools/update_depot_tools"
+          touch "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          test -f "$GITHUB_WORKSPACE/depot_tools/python3_bin_reldir.txt"
 
       - name: Set up sccache
         if: inputs.use_sccache
