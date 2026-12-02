@@ -58,7 +58,7 @@ env:
   ELECTRON_TAG: v22.3.27
   SCCACHE_GHA_ENABLED: ${{ inputs.use_sccache && 'true' || 'false' }}
   SCCACHE_LOG: sccache::server=debug,sccache::cache=debug,opendal=warn
-  SCCACHE_ERROR_LOG: ${{ runner.temp }}/sccache.log
+  SCCACHE_ERROR_LOG: ${{ github.workspace }}/sccache.log
   BUILD_DEADLINE_MINUTES: 335
   MAX_RUNS: 6
   HUSKY: '0'
