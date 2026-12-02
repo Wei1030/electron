@@ -368,13 +368,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: depot_tools
-          key: depot-tools-${{ runner.os }}-v1
+          key: depot-tools-${{ runner.os }}-v2
 
       - name: Download depot_tools
         if: steps.cache_tools.outputs.cache-hit != 'true'
         run: |
           git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
           touch depot_tools/.disable_auto_update
+
+      - name: Bootstrap depot_tools
+        run: |
+          ./depot_tools/ensure_bootstrap
+          test -f depot_tools/python3_bin_reldir.txt
 
       - name: Set up sccache
         if: inputs.use_sccache
@@ -582,13 +587,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: depot_tools
-          key: depot-tools-${{ runner.os }}-${{ runner.arch }}-v1
+          key: depot-tools-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: Download depot_tools
         if: steps.cache_tools.outputs.cache-hit != 'true'
         run: |
           git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
           touch depot_tools/.disable_auto_update
+
+      - name: Bootstrap depot_tools
+        run: |
+          ./depot_tools/ensure_bootstrap
+          test -f depot_tools/python3_bin_reldir.txt
 
       - name: Set up sccache
         if: inputs.use_sccache
