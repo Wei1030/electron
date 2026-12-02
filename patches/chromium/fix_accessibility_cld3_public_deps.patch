@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Custom Build <custom@electron>
+Date: Wed, 2 Dec 2026 16:38:00 +0000
+Subject: build: add missing cld_3 dep to ui/accessibility/platform/BUILD.gn
+
+ui/accessibility/platform/automation/automation_ax_tree_wrapper.cc includes
+ui/accessibility/ax_language_detection.h (via allow_circular_includes_from),
+which pulls in third_party/cld_3 headers needing generated
+cld_3/protos/feature_extractor.pb.h. Adding //third_party/cld_3/src/src:cld_3
+to platform's deps ensures cld_3 protos are generated before compiling
+automation_ax_tree_wrapper.cc.
+
+diff --git a/ui/accessibility/platform/BUILD.gn b/ui/accessibility/platform/BUILD.gn
+index 029fa10..086ea23 100644
+--- a/ui/accessibility/platform/BUILD.gn
++++ b/ui/accessibility/platform/BUILD.gn
+@@ -118,6 +118,7 @@ source_set("platform") {
+       "//base:i18n",
+       "//components/crash/core/common:crash_key",
+       "//gin",
++      "//third_party/cld_3/src/src:cld_3",
+     ]
+   }
+ 
