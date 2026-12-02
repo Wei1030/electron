@@ -177,3 +177,4 @@ remove_hevc_main_main10_profile_limit.patch
 fix_webui_module_path.patch
 support_vs2026_toolchain.patch
 fix_mediastream_pause_frame_oom.patch
+skip_obsolete_deps_hooks_and_jammy.patch

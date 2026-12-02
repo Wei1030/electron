@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Custom Build <custom@electron>
+Date: Wed, 2 Dec 2026 09:30:00 +0000
+Subject: build: skip retired M108 DEPS hooks and support Ubuntu 22.04 in install-build-deps.sh
+
+Skip vpython3_common, mac_toolchain, and tools_traffic_annotation_* hooks
+whose upstream GCS/PyPI artifacts are no longer published for Chromium 108,
+and recognize Ubuntu 22.04 (jammy) / libffi8 / php8.1 in install-build-deps.sh.
+
+diff --git a/DEPS b/DEPS
+index caa80f8..7750178 100644
+--- a/DEPS
++++ b/DEPS
+@@ -3897,18 +3897,6 @@ skip_child_includes = [
+ 
+ 
+ hooks = [
+-  # Download and initialize "vpython" VirtualEnv environment packages for
+-  # Python3. We do this before running any other hooks so that any other
+-  # hooks that might use vpython don't trip over unexpected issues and
+-  # don't run slower than they might otherwise need to.
+-  {
+-    'name': 'vpython3_common',
+-    'pattern': '.',
+-    'action': [ 'vpython3',
+-                '-vpython-spec', 'src/.vpython3',
+-                '-vpython-tool', 'install',
+-    ],
+-  },
+   {
+     # This clobbers when necessary (based on get_landmines.py). This should
+     # run as early as possible so that other things that get/generate into the
+@@ -4048,13 +4036,6 @@ hooks = [
+     'condition': 'checkout_win',
+     'action': ['python3', 'src/build/vs_toolchain.py', 'update', '--force'],
+   },
+-  {
+-    # Update the Mac toolchain if necessary.
+-    'name': 'mac_toolchain',
+-    'pattern': '.',
+-    'condition': 'checkout_mac or checkout_ios',
+-    'action': ['python3', 'src/build/mac_toolchain.py'],
+-  },
+   {
+     # Update the prebuilt clang toolchain.
+     # Note: On Win, this should run after win_toolchain, as it may use it.
+@@ -4516,37 +4497,6 @@ hooks = [
+     ],
+   },
+ 
+-  # This is used to ensure that all network operations are properly
+-  # annotated so we can document what they're for.
+-  {
+-    'name': 'tools_traffic_annotation_linux',
+-    'pattern': '.',
+-    'condition': 'host_os == "linux" and checkout_traffic_annotation_tools',
+-    'action': [ 'python3',
+-                'src/third_party/depot_tools/download_from_google_storage.py',
+-                '--no_resume',
+-                '--no_auth',
+-                '--num_threads=4',
+-                '--bucket', 'chromium-tools-traffic_annotation',
+-                '-d', 'src/tools/traffic_annotation/bin/linux64',
+-    ],
+-  },
+-
+-# This is used to ensure that all network operations are properly
+-# annotated so we can document what they're for.
+-  {
+-    'name': 'tools_traffic_annotation_windows',
+-    'pattern': '.',
+-    'condition': 'host_os == "win" and checkout_traffic_annotation_tools',
+-    'action': [ 'python3',
+-                'src/third_party/depot_tools/download_from_google_storage.py',
+-                '--no_resume',
+-                '--no_auth',
+-                '--num_threads=4',
+-                '--bucket', 'chromium-tools-traffic_annotation',
+-                '-d', 'src/tools/traffic_annotation/bin/win32',
+-    ],
+-  },
+ 
+   # Pull down Zucchini test data.
+   {
+diff --git a/build/install-build-deps.sh b/build/install-build-deps.sh
+index ee69ac1..c6077a1 100644
+--- a/build/install-build-deps.sh
++++ b/build/install-build-deps.sh
+@@ -98,7 +98,7 @@ fi
+ distro_codename=$(lsb_release --codename --short)
+ distro_id=$(lsb_release --id --short)
+ # TODO(crbug.com/1199405): Remove 14.04 (trusty) and 16.04 (xenial).
+-supported_codenames="(trusty|xenial|bionic|disco|eoan|focal|groovy)"
++supported_codenames="(trusty|xenial|bionic|disco|eoan|focal|groovy|jammy)"
+ supported_ids="(Debian)"
+ if [ 0 -eq "${do_unsupported-0}" ] && [ 0 -eq "${do_quick_check-0}" ] ; then
+   if [[ ! $distro_codename =~ $supported_codenames &&
+@@ -271,7 +271,9 @@ common_lib_list="\
+   zlib1g
+ "
+ 
+-if package_exists libffi7; then
++if package_exists libffi8; then
++  common_lib_list="${common_lib_list} libffi8"
++elif package_exists libffi7; then
+   common_lib_list="${common_lib_list} libffi7"
+ elif package_exists libffi6; then
+   common_lib_list="${common_lib_list} libffi6"
+@@ -408,7 +410,11 @@ if package_exists apache2.2-bin; then
+ else
+   backwards_compatible_list="${backwards_compatible_list} apache2-bin"
+ fi
+-if package_exists php7.4-cgi; then
++if package_exists php8.1-cgi; then
++  backwards_compatible_list="${backwards_compatible_list} php8.1-cgi libapache2-mod-php8.1"
++elif package_exists php8.0-cgi; then
++  backwards_compatible_list="${backwards_compatible_list} php8.0-cgi libapache2-mod-php8.0"
++elif package_exists php7.4-cgi; then
+   backwards_compatible_list="${backwards_compatible_list} php7.4-cgi libapache2-mod-php7.4"
+ elif package_exists php7.3-cgi; then
+   backwards_compatible_list="${backwards_compatible_list} php7.3-cgi libapache2-mod-php7.3"

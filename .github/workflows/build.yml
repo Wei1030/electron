@@ -161,7 +161,9 @@ jobs:
               "custom_vars": {
                 "checkout_pgo_profiles": False,
                 "checkout_clang_tidy": False,
+                "checkout_traffic_annotation_tools": False,
                 "use_mtime_cache": False,
+                "apply_patches": False,
               },
             },
           ]
@@ -184,7 +186,15 @@ jobs:
           }
           exit 1
 
-      - name: Apply patches and run hooks (gclient runhooks)
+      - name: Apply Electron and custom patches
+        shell: pwsh
+        working-directory: D:\w
+        run: |
+          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          & python3.bat src/electron/script/apply_all_patches.py src/electron/patches/config.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run gclient hooks (gclient runhooks)
         shell: pwsh
         working-directory: D:\w
         run: |
@@ -383,7 +393,9 @@ jobs:
               "custom_vars": {
                 "checkout_pgo_profiles": False,
                 "checkout_clang_tidy": False,
+                "checkout_traffic_annotation_tools": False,
                 "use_mtime_cache": False,
+                "apply_patches": False,
               },
             },
           ]
@@ -403,13 +415,19 @@ jobs:
           done
           exit 1
 
+      - name: Apply Electron and custom patches
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          cd "$BUILD_ROOT"
+          python3 src/electron/script/apply_all_patches.py src/electron/patches/config.json
+
       - name: Install Linux build dependencies
         run: |
           sudo "$BUILD_ROOT/src/build/install-build-deps.sh" \
             --no-prompt --no-arm --no-chromeos-fonts --no-nacl --no-syms
           df -h / /mnt || true
 
-      - name: Apply patches and run hooks (gclient runhooks)
+      - name: Run gclient hooks (gclient runhooks)
         run: |
           export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
           cd "$BUILD_ROOT"
@@ -589,7 +607,9 @@ jobs:
               "custom_vars": {
                 "checkout_pgo_profiles": False,
                 "checkout_clang_tidy": False,
+                "checkout_traffic_annotation_tools": False,
                 "use_mtime_cache": False,
+                "apply_patches": False,
               },
             },
           ]
@@ -608,7 +628,12 @@ jobs:
           done
           exit 1
 
-      - name: Apply patches and run hooks (gclient runhooks)
+      - name: Apply Electron and custom patches
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          python3 src/electron/script/apply_all_patches.py src/electron/patches/config.json
+
+      - name: Run gclient hooks (gclient runhooks)
         run: |
           export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
           gclient runhooks
