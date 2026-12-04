@@ -4,6 +4,7 @@
 #include "shell/browser/external_video/external_video_source.h"
 
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 
 #include <algorithm>
 #include <atomic>
@@ -4236,8 +4237,15 @@ ExternalVideoSource::CreateTextureSlotOnSequence(
       gpu::SHARED_IMAGE_USAGE_GLES2 | gpu::SHARED_IMAGE_USAGE_RASTER |
       gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_SCANOUT;
 
+  // Chromium 108's D3DImageBackingFactory creates biplanar DXGI SharedImages
+  // (BufferPlane::Y / BufferPlane::UV) with GL_TEXTURE_EXTERNAL_OES and
+  // single-plane (BufferPlane::DEFAULT) with GL_TEXTURE_2D.
+  const uint32_t win_texture_target =
+      biplanar ? static_cast<uint32_t>(GL_TEXTURE_EXTERNAL_OES)
+               : static_cast<uint32_t>(GL_TEXTURE_2D);
+
   auto slot = base::MakeRefCounted<TextureSlot>(
-      buffer_id, coded_size, slot_format, static_cast<uint32_t>(GL_TEXTURE_2D),
+      buffer_id, coded_size, slot_format, win_texture_target,
       /*overlay_capable=*/true);
   if (biplanar) {
     slot->mailbox_y = sii_->CreateSharedImage(
@@ -4451,10 +4459,16 @@ void ExternalVideoSource::SubmitImportedGpuFrameOnSequence(
         gpu::SHARED_IMAGE_USAGE_GLES2 | gpu::SHARED_IMAGE_USAGE_RASTER |
         gpu::SHARED_IMAGE_USAGE_DISPLAY_READ | gpu::SHARED_IMAGE_USAGE_SCANOUT;
 
+    // Chromium 108's D3DImageBackingFactory creates biplanar DXGI SharedImages
+    // (BufferPlane::Y / BufferPlane::UV) with GL_TEXTURE_EXTERNAL_OES and
+    // single-plane (BufferPlane::DEFAULT) with GL_TEXTURE_2D.
+    const uint32_t win_texture_target =
+        biplanar ? static_cast<uint32_t>(GL_TEXTURE_EXTERNAL_OES)
+                 : static_cast<uint32_t>(GL_TEXTURE_2D);
+
     slot = base::MakeRefCounted<TextureSlot>(
-        new_id, payload->coded_size, payload->slot_format,
-        static_cast<uint32_t>(GL_TEXTURE_2D), /*overlay_capable=*/true,
-        /*imported=*/true, cacheable);
+        new_id, payload->coded_size, payload->slot_format, win_texture_target,
+        /*overlay_capable=*/true, /*imported=*/true, cacheable);
     slot->import_key = key;
     if (biplanar) {
       slot->mailbox_y = sii_->CreateSharedImage(
