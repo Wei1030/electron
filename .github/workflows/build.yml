@@ -60,7 +60,8 @@ env:
   SCCACHE_LOG: sccache::server=debug,sccache::cache=debug,opendal=warn
   SCCACHE_ERROR_LOG: ${{ github.workspace }}/sccache.log
   BUILD_DEADLINE_MINUTES: 335
-  MAX_RUNS: 6
+  # 1 initial run + at most 3 automatic continuations (4 runs total).
+  MAX_RUNS: 4
   HUSKY: '0'
   PYTHONIOENCODING: UTF-8
 
