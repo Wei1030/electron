@@ -174,14 +174,8 @@ jobs:
         if: inputs.use_sccache
         uses: mozilla-actions/sccache-action@v0.0.9
 
-      # Short junction avoids 260-char MAX_PATH failures with Blink bindings + sccache.
-      - name: Create short path junction
-        shell: cmd
-        run: mklink /J D:\w "%GITHUB_WORKSPACE%"
-
       - name: Write .gclient config
         shell: pwsh
-        working-directory: D:\w
         run: |
           @"
           solutions = [
@@ -204,9 +198,8 @@ jobs:
 
       - name: Sync Chromium and dependencies (gclient sync)
         shell: pwsh
-        working-directory: D:\w
         run: |
-          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             Write-Host "gclient sync attempt $attempt..."
             $syncArgs = @('sync', '--no-history', '--nohooks')
@@ -220,26 +213,24 @@ jobs:
 
       - name: Apply Electron patches
         shell: pwsh
-        working-directory: D:\w
         run: |
-          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
           & python3.bat src/electron/script/apply_all_patches.py src/electron/patches/config.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run gclient hooks (gclient runhooks)
         shell: pwsh
-        working-directory: D:\w
         run: |
-          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
           & gclient.bat runhooks
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate GN build files
         shell: pwsh
-        working-directory: D:\w\src
+        working-directory: src
         run: |
-          $env:PATH = "D:\w\depot_tools;$env:PATH"
-          $env:CHROMIUM_BUILDTOOLS_PATH = "D:\w\src\buildtools"
+          $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
+          $env:CHROMIUM_BUILDTOOLS_PATH = "$env:GITHUB_WORKSPACE\src\buildtools"
           New-Item -ItemType Directory -Force -Path out\Release | Out-Null
           $argsLines = @(
             'import("//electron/build/args/release.gn")',
@@ -274,10 +265,10 @@ jobs:
         id: build
         timeout-minutes: ${{ fromJSON(steps.budget.outputs.minutes) }}
         shell: pwsh
-        working-directory: D:\w\src
+        working-directory: src
         run: |
-          $env:PATH = "D:\w\depot_tools;$env:PATH"
-          $env:CHROMIUM_BUILDTOOLS_PATH = "D:\w\src\buildtools"
+          $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
+          $env:CHROMIUM_BUILDTOOLS_PATH = "$env:GITHUB_WORKSPACE\src\buildtools"
           $exitFile = Join-Path $env:RUNNER_TEMP 'build-exit'
           if (Test-Path $exitFile) { Remove-Item -Force $exitFile }
           & autoninja.bat -C out/Release electron
@@ -306,10 +297,10 @@ jobs:
 
       - name: Package distribution
         shell: pwsh
-        working-directory: D:\w\src
+        working-directory: src
         run: |
-          $env:PATH = "D:\w\depot_tools;$env:PATH"
-          $env:CHROMIUM_BUILDTOOLS_PATH = "D:\w\src\buildtools"
+          $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
+          $env:CHROMIUM_BUILDTOOLS_PATH = "$env:GITHUB_WORKSPACE\src\buildtools"
           # Verify external video C symbols are exported from electron.exe
           $readobj = 'third_party\llvm-build\Release+Asserts\bin\llvm-readobj.exe'
           if (Test-Path $readobj) {
@@ -322,19 +313,21 @@ jobs:
           }
           & autoninja.bat -C out/Release electron:electron_dist_zip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          New-Item -ItemType Directory -Force -Path D:\w\output | Out-Null
+          $outDir = Join-Path $env:GITHUB_WORKSPACE 'output'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $pkgName = "electron-$($env:ELECTRON_TAG)-win32-$($env:TARGET_ARCH_NAME).zip"
-          Copy-Item -Force out\Release\dist.zip "D:\w\output\$pkgName"
+          $pkgPath = Join-Path $outDir $pkgName
+          Copy-Item -Force out\Release\dist.zip $pkgPath
           # Verify custom C header is packaged inside dist.zip
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead("D:\w\output\$pkgName")
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($pkgPath)
           $hasHeader = ($zip.Entries | Where-Object { $_.FullName -eq 'electron_external_video.h' }).Count -gt 0
           $zip.Dispose()
           if (-not $hasHeader) {
             Write-Error "electron_external_video.h missing from $pkgName!"
             exit 1
           }
-          Get-Item "D:\w\output\$pkgName" | Format-Table Name, Length
+          Get-Item $pkgPath | Format-Table Name, Length
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
