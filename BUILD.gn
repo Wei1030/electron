@@ -650,7 +650,6 @@ source_set("electron_lib") {
     "//device/fido",
     "//device/fido/strings",
     "//gin",
-    "//gpu",
     "//gpu/command_buffer/client",
     "//gpu/command_buffer/common",
     "//gpu/config",

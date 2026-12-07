@@ -126,6 +126,29 @@ jobs:
           & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -format text -property installationPath,installationVersion
           Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" | Select-Object -ExpandProperty Name
 
+      # Chromium 156 pins Windows SDK 10.0.28000.0 in build/toolchain/win/setup_toolchain.py
+      # and build/vs_toolchain.py; install it cleanly if the runner only ships 10.0.26100.0.
+      - name: Install Windows 11 SDK 10.0.28000
+        shell: pwsh
+        run: |
+          $sdkUm = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um"
+          if (-not (Test-Path $sdkUm)) {
+            Write-Host "Installing Windows SDK 10.0.28000..."
+            $sdkInstaller = Join-Path $env:RUNNER_TEMP 'winsdksetup.exe'
+            Invoke-WebRequest -Uri 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' -OutFile $sdkInstaller
+            $p = Start-Process -FilePath $sdkInstaller -ArgumentList '/features OptionId.DesktopCPPx64 OptionId.DesktopCPPx86 OptionId.DesktopCPPArm64 OptionId.WindowsDesktopDebuggers OptionId.UWPCPP OptionId.SigningTools /q /norestart /ceip off' -Wait -PassThru
+            Write-Host "winsdksetup.exe exited with code $($p.ExitCode)"
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+              exit $p.ExitCode
+            }
+            Remove-Item -Force $sdkInstaller
+          }
+          if (-not (Test-Path $sdkUm)) {
+            Write-Error "Windows SDK 10.0.28000.0 still not found after install!"
+            exit 1
+          }
+          Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" | Select-Object -ExpandProperty Name
+
       - name: Cache depot_tools
         id: cache_tools
         uses: actions/cache@v4
