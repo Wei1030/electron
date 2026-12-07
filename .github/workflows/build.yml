@@ -1,538 +1,901 @@
-name: Build
+# Builds custom Electron v45.6.1 distributions (Windows x64/arm64, Linux x64,
+# macOS arm64/x64) with ZERO Chromium/FFmpeg patches and the cross-platform
+# external video source GPU/YUV push API (electron_external_video.h).
+#
+# Trigger from Actions UI or via:
+#   gh workflow run build.yml --repo Wei1030/electron --ref custom-v45.6.1
+
+name: Build Electron v45.6.1
+run-name: Build Electron v45.6.1${{ inputs.attempt != '1' && format(' (continued, run {0})', inputs.attempt) || '' }}
 
 on:
   workflow_dispatch:
     inputs:
-      build-image-sha:
-        type: string
-        description: 'SHA for electron/build image'
+      windows_x64:
+        description: Build Windows x64 (64-bit)
+        type: boolean
+        default: true
+      windows_arm64:
+        description: Build Windows arm64
+        type: boolean
+        default: false
+      linux_x64:
+        description: Build Linux x64
+        type: boolean
+        default: true
+      macos_arm64:
+        description: Build macOS arm64 (Apple Silicon)
+        type: boolean
+        default: true
+      macos_x64:
+        description: Build macOS x64 (Intel)
+        type: boolean
+        default: true
+      use_sccache:
+        description: Cache compiler outputs with sccache in GitHub Actions cache and auto-continue timed-out builds
+        type: boolean
+        default: true
+      release:
+        description: Publish a GitHub Release with the built packages
+        type: boolean
+        default: true
+      release_tag:
+        description: Append packages to an existing release tag instead of creating a new one
+        required: false
         default: ''
+      attempt:
+        description: Run number in a chain of continued runs (managed automatically)
         required: false
-      skip-macos:
-        type: boolean
-        description: 'Skip macOS builds'
-        default: false
-        required: false
-      skip-linux:
-        type: boolean
-        description: 'Skip Linux builds'
-        default: false
-        required: false
-      skip-windows:
-        type: boolean
-        description: 'Skip Windows builds'
-        default: false
-        required: false
-      skip-lint:
-        type: boolean
-        description: 'Skip lint check'
-        default: false
-        required: false
-      enable-ssh:
-        description: 'Enable SSH debugging'
-        required: false
-        type: boolean
-        default: false
-  push:
-    branches:
-      - main
-      - '[1-9][0-9]-x-y'
-  pull_request:
+        default: '1'
 
-defaults:
-  run:
-    shell: bash
+permissions:
+  contents: write  # create/update GitHub Releases
+  actions: write   # dispatch continued runs
 
-permissions: {}
+env:
+  ELECTRON_TAG: v45.6.1
+  ELECTRON_VERSION: 45.6.1
+  SCCACHE_GHA_ENABLED: ${{ inputs.use_sccache && 'true' || 'false' }}
+  SCCACHE_LOG: sccache::server=debug,sccache::cache=debug,opendal=warn
+  SCCACHE_ERROR_LOG: ${{ github.workspace }}/sccache.log
+  BUILD_DEADLINE_MINUTES: 335
+  # 1 initial run + at most 3 automatic continuations (4 runs total).
+  MAX_RUNS: 4
+  AUTONINJA_USE_SISO: '0'
+  HUSKY: '0'
+  PYTHONIOENCODING: UTF-8
 
 jobs:
-  setup:
-    if: github.repository == 'electron/electron'
-    runs-on: ubuntu-slim
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-        docs: ${{ fromJSON(steps.filter.outputs.results).docs }}
-        src: ${{ fromJSON(steps.filter.outputs.results).src }}
-        native: ${{ fromJSON(steps.filter.outputs.results).native }}
-        build-image-sha: ${{ steps.build-image-sha.outputs.build-image-sha }}
-        docs-only: ${{ steps.set-output.outputs.docs-only }}
-        pgo-only: ${{ steps.set-output.outputs.pgo-only }}
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        ref: ${{ github.event.pull_request.head.sha }}
-    # The filters are evaluated per-pattern and OR'd together, so the src
-    # exclusions must live inside a single negated brace pattern - a second
-    # negated pattern would match (and re-include) every file the first one
-    # excluded.
-    - uses: ./.github/actions/paths-filter
-      id: filter
-      with:
-        filters: |
-          # Only files that cannot possibly affect build output may join the
-          # docs-only set (this list AND the matching src exclusion below).
-          # Never add .github/workflows/** or .github/actions/** here - CI
-          # changes can affect builds (e.g. the checkout action feeds the
-          # DEPS hash).
-          docs:
-            - 'docs/**'
-            - '.claude/**'
-            - '.github/CODEOWNERS'
-            - '.github/ISSUE_TEMPLATE/**'
-            - '.github/PULL_REQUEST_TEMPLATE.md'
-            - '.github/config.yml'
-            - '.github/copilot-instructions.md'
-            - '.github/dependabot.yml'
-            - '.github/faraday.yml'
-            - README.md
-            - REVIEW.md
-            - SECURITY.md
-            - CONTRIBUTING.md
-            - CODE_OF_CONDUCT.md
-          pgo:
-            - 'build/pgo_profiles/*.pgo.txt'
-          src:
-            - '!{docs/**,.claude/**,.github/CODEOWNERS,.github/ISSUE_TEMPLATE/**,.github/PULL_REQUEST_TEMPLATE.md,.github/config.yml,.github/copilot-instructions.md,.github/dependabot.yml,.github/faraday.yml,README.md,REVIEW.md,SECURITY.md,CONTRIBUTING.md,CODE_OF_CONDUCT.md,build/pgo_profiles/*.pgo.txt}'
-          # Changes that can affect compiled native code (C/C++/Objective-C,
-          # GN build config, patches, and the Chromium checkout inputs).
-          # Currently gates clang-tidy; designed to be reused by future
-          # native-only gates (e.g. gn-check, node/nan tests).
-          native:
-            - '**/*.c'
-            - '**/*.cc'
-            - '**/*.cpp'
-            - '**/*.h'
-            - '**/*.hpp'
-            - '**/*.mm'
-            - '**/*.gn'
-            - '**/*.gni'
-            - '.clang-tidy'
-            - 'patches/**'
-            - 'chromium_src/**'
-            - 'build/**'
-            - DEPS
-    - name: Set Build Image SHA
-      id: build-image-sha
-      uses: ./.github/actions/build-image-sha
-      with:
-        override: ${{ inputs.build-image-sha }}
-    - name: Set Docs Only
-      id: set-output
-      run: |
-        echo "docs-only=${{ fromJSON(steps.filter.outputs.results).docs == 'true' && fromJSON(steps.filter.outputs.results).src == 'false' }}" >> "$GITHUB_OUTPUT"
-        echo "pgo-only=${{ fromJSON(steps.filter.outputs.results).pgo == 'true' && fromJSON(steps.filter.outputs.results).src == 'false' && fromJSON(steps.filter.outputs.results).docs == 'false' }}" >> "$GITHUB_OUTPUT"
-
-  # Lint Jobs
-  # pgo-only changes skip the actual lint work: the state files are
-  # machine-written single-line text files no linter covers. The skip is
-  # passed into the reusable workflow (rather than gating this caller) so the
-  # reusable workflow still runs and the required "lint / Lint" check is still
-  # reported as skipped, which branch protection treats as satisfied.
-  lint:
-    needs: setup
-    if: ${{ !inputs.skip-lint }}
-    uses: ./.github/workflows/pipeline-electron-lint.yml
-    permissions:
-      contents: read
-    with:
-      container: '{"image":"ghcr.io/electron/build:${{ needs.setup.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-      skip: ${{ needs.setup.outputs.pgo-only == 'true' }}
-    secrets: inherit
-
-  # Docs Only Jobs
-  docs-only:
-    needs: [setup, checkout-linux]
-    if: ${{ needs.setup.outputs.docs-only == 'true' }}
-    uses: ./.github/workflows/pipeline-electron-docs-only.yml
-    permissions:
-      contents: read
-    with:
-      container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-    secrets: inherit
-
-  # Checkout Jobs
-  checkout-macos:
-    needs: setup
-    if: ${{ needs.setup.outputs.src == 'true' && !inputs.skip-macos}}
-    runs-on: electron-arc-centralus-linux-amd64-32core
-    permissions:
-      contents: read
-    container:
-      image: ghcr.io/electron/build:${{ needs.setup.outputs.build-image-sha }}
-      options: --user root --umask 0022
-      volumes:
-        - /mnt/cross-instance-cache:/mnt/cross-instance-cache
-        - /var/run/sas:/var/run/sas
-    # This sync runs on a Linux x64 host, but every job that consumes the
-    # macOS src cache runs on an Apple Silicon runner, so describe that host
-    # to gclient: host_os picks the mac deps and hooks, host_cpu picks their
-    # arm64 variants (clang, rust, dsymutil, typescript-go, ...). CIPD
-    # packages templated on ${platform}/${arch} are still resolved by the
-    # cipd client on this Linux host; fix-sync swaps those in on the runner.
+  windows:
+    if: inputs.windows_x64 || inputs.windows_arm64
+    name: Windows ${{ matrix.arch }}
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(format('[{0}{1}{2}]', inputs.windows_x64 && '"x64"' || '', (inputs.windows_x64 && inputs.windows_arm64) && ',' || '', inputs.windows_arm64 && '"arm64"' || '')) }}
     env:
-      CHROMIUM_GIT_COOKIE: ${{ secrets.CHROMIUM_GIT_COOKIE }}
-      GCLIENT_EXTRA_ARGS: '--custom-var=checkout_mac=True --custom-var=host_os=mac --custom-var=host_cpu=arm64'
-    outputs:
-      build-image-sha: ${{ needs.setup.outputs.build-image-sha }}
+      TARGET_CPU: ${{ matrix.arch }}
+      TARGET_ARCH_NAME: ${{ matrix.arch }}
+      NPM_CONFIG_ARCH: ${{ matrix.arch }}
+      PLATFORM_KEY: windows-${{ matrix.arch }}
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
     steps:
-    - name: Checkout Electron
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        path: src/electron
-        fetch-depth: 0
-        ref: ${{ github.event.pull_request.head.sha }}
-    - name: Checkout & Sync & Save
-      uses: ./src/electron/.github/actions/checkout
-      with:
-        generate-sas-token: 'true'
-        target-platform: macos
+      - name: Record start time
+        shell: bash
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-  # No plain src gate here: the docs-only compile needs this checkout even
-  # when src is false. pgo-only changes have no consumer for it, so they
-  # skip it via the docs-only output instead.
-  checkout-linux:
-    needs: setup
-    if: ${{ (needs.setup.outputs.src == 'true' || needs.setup.outputs.docs-only == 'true') && !inputs.skip-linux }}
-    runs-on: electron-arc-centralus-linux-amd64-32core
-    permissions:
-      contents: read
-    container:
-      image: ghcr.io/electron/build:${{ needs.setup.outputs.build-image-sha }}
-      options: --user root --umask 0022
-      volumes:
-        - /mnt/cross-instance-cache:/mnt/cross-instance-cache
-        - /var/run/sas:/var/run/sas
+      - name: Configure git
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git config --global core.fscache true
+          git config --global core.preloadindex true
+          git config --global user.name "Electron Custom CI"
+          git config --global user.email "ci@electron.local"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Checkout Electron source
+        uses: actions/checkout@v4
+        with:
+          path: src/electron
+          fetch-depth: 50
+          fetch-tags: true
+
+      - name: Ensure .git/packed-refs exists
+        shell: pwsh
+        run: |
+          git -C src/electron pack-refs --all
+          if (-not (Test-Path src\electron\.git\packed-refs)) {
+            Write-Error "src/electron/.git/packed-refs was not created!"
+            exit 1
+          }
+
+      - name: Show machine info
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}
+          "Logical CPUs: $((Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors)"
+          node -v
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -all -format text -property installationPath,installationVersion
+          Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" | Select-Object -ExpandProperty Name
+
+      - name: Cache depot_tools
+        id: cache_tools
+        uses: actions/cache@v4
+        with:
+          path: depot_tools
+          key: depot-tools-${{ runner.os }}-${{ runner.arch }}-v4
+
+      - name: Download depot_tools
+        if: steps.cache_tools.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri 'https://storage.googleapis.com/chrome-infra/depot_tools.zip' -OutFile 'depot_tools.zip'
+          Expand-Archive -Path 'depot_tools.zip' -DestinationPath 'depot_tools' -Force
+          Remove-Item -Force 'depot_tools.zip'
+
+      - name: Bootstrap depot_tools
+        shell: cmd
+        run: |
+          cd /d "%GITHUB_WORKSPACE%\depot_tools"
+          call update_depot_tools.bat || exit /b 1
+
+      - name: Set up sccache
+        if: inputs.use_sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      # Short junction avoids 260-char MAX_PATH failures with Blink bindings + sccache.
+      - name: Create short path junction
+        shell: cmd
+        run: mklink /J D:\w "%GITHUB_WORKSPACE%"
+
+      - name: Write .gclient config
+        shell: pwsh
+        working-directory: D:\w
+        run: |
+          @"
+          solutions = [
+            {
+              "name": "src/electron",
+              "url": "https://github.com/${env:GITHUB_REPOSITORY}.git",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {
+                "checkout_pgo_profiles": False,
+                "checkout_clang_tidy": False,
+                "use_mtime_cache": False,
+                "apply_patches": False,
+              },
+            },
+          ]
+          "@ | Set-Content -Path .gclient -Encoding ASCII
+          Get-Content .gclient
+
+      - name: Sync Chromium and dependencies (gclient sync)
+        shell: pwsh
+        working-directory: D:\w
+        run: |
+          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "gclient sync attempt $attempt..."
+            $syncArgs = @('sync', '--no-history', '--nohooks')
+            if ($attempt -gt 1) { $syncArgs += @('--reset', '--force') }
+            & gclient.bat @syncArgs
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            Write-Host "::warning::gclient sync failed (attempt $attempt, exit $LASTEXITCODE)"
+            if ($attempt -lt 3) { Start-Sleep -Seconds 60 }
+          }
+          exit 1
+
+      - name: Apply Electron patches
+        shell: pwsh
+        working-directory: D:\w
+        run: |
+          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          & python3.bat src/electron/script/apply_all_patches.py src/electron/patches/config.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run gclient hooks (gclient runhooks)
+        shell: pwsh
+        working-directory: D:\w
+        run: |
+          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          & gclient.bat runhooks
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Generate GN build files
+        shell: pwsh
+        working-directory: D:\w\src
+        run: |
+          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          $env:CHROMIUM_BUILDTOOLS_PATH = "D:\w\src\buildtools"
+          New-Item -ItemType Directory -Force -Path out\Release | Out-Null
+          $argsLines = @(
+            'import("//electron/build/args/release.gn")',
+            "override_electron_version = `"$($env:ELECTRON_VERSION)`"",
+            "target_cpu = `"$($env:TARGET_CPU)`"",
+            'is_debug = false',
+            'symbol_level = 0',
+            'blink_symbol_level = 0',
+            'v8_symbol_level = 0',
+            'media_use_ffmpeg = true',
+            'chrome_pgo_phase = 0',
+            'v8_builtins_profiling_log_file = ""',
+            'use_thin_lto = false',
+            'use_siso = false'
+          )
+          if ('${{ inputs.use_sccache }}' -eq 'true') {
+            $argsLines += 'cc_wrapper = "sccache"'
+          }
+          $argsLines | Set-Content -Path out\Release\args.gn -Encoding ASCII
+          Get-Content out\Release\args.gn
+          & gn.bat gen out/Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & gn.bat check out/Release //electron:electron_lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build time budget
+        id: budget
+        shell: bash
+        run: bash src/electron/.github/scripts/ci-build-budget.sh
+
+      - name: Build Electron
+        id: build
+        timeout-minutes: ${{ fromJSON(steps.budget.outputs.minutes) }}
+        shell: pwsh
+        working-directory: D:\w\src
+        run: |
+          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          $env:CHROMIUM_BUILDTOOLS_PATH = "D:\w\src\buildtools"
+          $exitFile = Join-Path $env:RUNNER_TEMP 'build-exit'
+          if (Test-Path $exitFile) { Remove-Item -Force $exitFile }
+          & autoninja.bat -C out/Release electron
+          $rc = $LASTEXITCODE
+          Set-Content -Path $exitFile -Value $rc -Encoding ASCII -NoNewline
+          exit $rc
+
+      - name: Check for time limit
+        id: time_limit
+        if: always() && steps.build.outcome == 'failure'
+        shell: bash
+        run: bash src/electron/.github/scripts/ci-time-limit.sh
+
+      - name: Upload time limit marker
+        if: always() && steps.time_limit.outputs.reached == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: timeout-${{ env.PLATFORM_KEY }}
+          path: ${{ runner.temp }}/time-limit-marker
+          retention-days: 3
+
+      - name: sccache stats
+        if: always() && inputs.use_sccache
+        shell: bash
+        run: bash src/electron/.github/scripts/sccache-stats.sh
+
+      - name: Package distribution
+        shell: pwsh
+        working-directory: D:\w\src
+        run: |
+          $env:PATH = "D:\w\depot_tools;$env:PATH"
+          $env:CHROMIUM_BUILDTOOLS_PATH = "D:\w\src\buildtools"
+          # Verify external video C symbols are exported from electron.exe
+          $readobj = 'third_party\llvm-build\Release+Asserts\bin\llvm-readobj.exe'
+          if (Test-Path $readobj) {
+            $exports = & $readobj --coff-exports out\Release\electron.exe | Select-String -Pattern 'electron_external_video_(create|push_frame|push_gpu_frame|destroy)'
+            $exports | ForEach-Object { $_.Line }
+            if ($exports.Count -lt 4) {
+              Write-Error "Missing exported electron_external_video_* symbols in electron.exe!"
+              exit 1
+            }
+          }
+          & autoninja.bat -C out/Release electron:electron_dist_zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path D:\w\output | Out-Null
+          $pkgName = "electron-$($env:ELECTRON_TAG)-win32-$($env:TARGET_ARCH_NAME).zip"
+          Copy-Item -Force out\Release\dist.zip "D:\w\output\$pkgName"
+          # Verify custom C header is packaged inside dist.zip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("D:\w\output\$pkgName")
+          $hasHeader = ($zip.Entries | Where-Object { $_.FullName -eq 'electron_external_video.h' }).Count -gt 0
+          $zip.Dispose()
+          if (-not $hasHeader) {
+            Write-Error "electron_external_video.h missing from $pkgName!"
+            exit 1
+          }
+          Get-Item "D:\w\output\$pkgName" | Format-Table Name, Length
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-windows-${{ matrix.arch }}
+          path: output/*.zip
+          retention-days: 3
+          compression-level: 0
+
+  linux:
+    if: inputs.linux_x64
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
     env:
-      CHROMIUM_GIT_COOKIE: ${{ secrets.CHROMIUM_GIT_COOKIE }}
-      DD_API_KEY: ${{ secrets.DD_API_KEY }}
-      GCLIENT_EXTRA_ARGS: '--custom-var=checkout_arm64=True'
-      PATCH_UP_APP_CREDS: ${{ secrets.PATCH_UP_APP_CREDS }}
-    outputs:
-      build-image-sha: ${{ needs.setup.outputs.build-image-sha}}
+      TARGET_CPU: x64
+      PLATFORM_KEY: linux-x64
     steps:
-    - name: Checkout Electron
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        path: src/electron
-        fetch-depth: 0
-        ref: ${{ github.event.pull_request.head.sha }}
-    - name: Checkout & Sync & Save
-      uses: ./src/electron/.github/actions/checkout
-      with:
-        target-platform: linux
+      - name: Record start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-  checkout-windows:
-    needs: setup
-    if: ${{ needs.setup.outputs.src == 'true' && !inputs.skip-windows }}
-    runs-on: electron-arc-centralus-linux-amd64-32core
-    permissions:
-      contents: read
-    container:
-      image: ghcr.io/electron/build:${{ needs.setup.outputs.build-image-sha }}
-      options: --user root --device /dev/fuse --cap-add SYS_ADMIN --umask 0022
-      volumes:
-        - /mnt/win-cache:/mnt/win-cache
-        - /var/run/sas:/var/run/sas
+      - name: Free disk space
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
+                      /usr/share/swift /usr/local/julia* /opt/microsoft || true
+          sudo docker image prune --all --force > /dev/null || true
+          df -h / /mnt || true
+          echo "Logical CPUs: $(nproc)"; free -g
+
+      - name: Configure git
+        run: |
+          git config --global core.autocrlf false
+          git config --global user.name "Electron Custom CI"
+          git config --global user.email "ci@electron.local"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Checkout Electron source
+        uses: actions/checkout@v4
+        with:
+          path: src/electron
+          fetch-depth: 50
+          fetch-tags: true
+
+      - name: Place build root on larger disk
+        run: |
+          git -C src/electron pack-refs --all
+          test -f src/electron/.git/packed-refs
+          root_free=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          mnt_free=$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || true)
+          echo "free: / ${root_free}G, /mnt ${mnt_free:-0}G"
+          if [ "${mnt_free:-0}" -gt "$root_free" ]; then
+            sudo mkdir -p /mnt/electron/src
+            sudo chown -R "$(id -u):$(id -g)" /mnt/electron
+            mv "$GITHUB_WORKSPACE/src/electron" /mnt/electron/src/electron
+            rmdir "$GITHUB_WORKSPACE/src"
+            ln -s /mnt/electron/src "$GITHUB_WORKSPACE/src"
+            echo "BUILD_ROOT=/mnt/electron" >> "$GITHUB_ENV"
+            echo "Using BUILD_ROOT=/mnt/electron"
+          else
+            echo "BUILD_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+            echo "Using BUILD_ROOT=$GITHUB_WORKSPACE"
+          fi
+
+      - name: Cache depot_tools
+        id: cache_tools
+        uses: actions/cache@v4
+        with:
+          path: depot_tools
+          key: depot-tools-${{ runner.os }}-${{ runner.arch }}-v4
+
+      - name: Download depot_tools
+        if: steps.cache_tools.outputs.cache-hit != 'true'
+        run: |
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
+
+      - name: Bootstrap depot_tools
+        run: |
+          rm -f "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          "$GITHUB_WORKSPACE/depot_tools/update_depot_tools"
+          touch "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          test -f "$GITHUB_WORKSPACE/depot_tools/python3_bin_reldir.txt"
+
+      - name: Set up sccache
+        if: inputs.use_sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Write .gclient config
+        run: |
+          cat > "$BUILD_ROOT/.gclient" << EOF
+          solutions = [
+            {
+              "name": "src/electron",
+              "url": "https://github.com/${GITHUB_REPOSITORY}.git",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {
+                "checkout_pgo_profiles": False,
+                "checkout_clang_tidy": False,
+                "use_mtime_cache": False,
+                "apply_patches": False,
+              },
+            },
+          ]
+          EOF
+          cat "$BUILD_ROOT/.gclient"
+
+      - name: Sync Chromium and dependencies (gclient sync)
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          cd "$BUILD_ROOT"
+          for i in 1 2 3; do
+            extra=""
+            [ "$i" -gt 1 ] && extra="--reset --force"
+            gclient sync --no-history --nohooks $extra && exit 0
+            echo "::warning::gclient sync failed (attempt $i)"
+            sleep 60
+          done
+          exit 1
+
+      - name: Apply Electron patches
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          cd "$BUILD_ROOT"
+          python3 src/electron/script/apply_all_patches.py src/electron/patches/config.json
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo "$BUILD_ROOT/src/build/install-build-deps.sh" \
+            --no-prompt --no-arm --no-chromeos-fonts --no-nacl --no-syms
+          df -h / /mnt || true
+
+      - name: Run gclient hooks (gclient runhooks)
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          cd "$BUILD_ROOT"
+          gclient runhooks
+
+      - name: Generate GN build files
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          export CHROMIUM_BUILDTOOLS_PATH="$BUILD_ROOT/src/buildtools"
+          cd "$BUILD_ROOT/src"
+          mkdir -p out/Release
+          cat > out/Release/args.gn << EOF
+          import("//electron/build/args/release.gn")
+          override_electron_version = "${ELECTRON_VERSION}"
+          target_cpu = "x64"
+          is_debug = false
+          symbol_level = 0
+          blink_symbol_level = 0
+          v8_symbol_level = 0
+          media_use_ffmpeg = true
+          chrome_pgo_phase = 0
+          v8_builtins_profiling_log_file = ""
+          use_thin_lto = false
+          use_siso = false
+          use_sysroot = true
+          EOF
+          if [ "${{ inputs.use_sccache }}" = "true" ]; then
+            echo 'cc_wrapper = "sccache"' >> out/Release/args.gn
+          fi
+          cat out/Release/args.gn
+          gn gen out/Release
+          gn check out/Release //electron:electron_lib
+
+      - name: Build time budget
+        id: budget
+        run: bash "$BUILD_ROOT/src/electron/.github/scripts/ci-build-budget.sh"
+
+      - name: Build Electron
+        id: build
+        timeout-minutes: ${{ fromJSON(steps.budget.outputs.minutes) }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          export CHROMIUM_BUILDTOOLS_PATH="$BUILD_ROOT/src/buildtools"
+          cd "$BUILD_ROOT/src"
+          rm -f "$RUNNER_TEMP/build-exit"
+          rc=0
+          autoninja -C out/Release electron || rc=$?
+          echo "$rc" > "$RUNNER_TEMP/build-exit"
+          exit "$rc"
+
+      - name: Check for time limit
+        id: time_limit
+        if: always() && steps.build.outcome == 'failure'
+        run: bash "$BUILD_ROOT/src/electron/.github/scripts/ci-time-limit.sh"
+
+      - name: Upload time limit marker
+        if: always() && steps.time_limit.outputs.reached == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: timeout-${{ env.PLATFORM_KEY }}
+          path: ${{ runner.temp }}/time-limit-marker
+          retention-days: 3
+
+      - name: sccache stats
+        if: always() && inputs.use_sccache
+        run: bash "$BUILD_ROOT/src/electron/.github/scripts/sccache-stats.sh"
+
+      - name: Package distribution
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          export CHROMIUM_BUILDTOOLS_PATH="$BUILD_ROOT/src/buildtools"
+          cd "$BUILD_ROOT/src"
+          # In Electron v45, electron_dist_zip automatically strips official Linux binaries
+          autoninja -C out/Release electron:electron_dist_zip
+          # Verify external video C symbols remain exported in .dynsym after strip
+          nm -D out/Release/electron | grep -E 'electron_external_video_(create|push_frame|push_gpu_frame|destroy)'
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          pkg="$GITHUB_WORKSPACE/output/electron-${ELECTRON_TAG}-linux-x64.zip"
+          cp out/Release/dist.zip "$pkg"
+          unzip -l "$pkg" | grep -q 'electron_external_video.h'
+          ls -lh "$pkg"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-linux-x64
+          path: output/*.zip
+          retention-days: 3
+          compression-level: 0
+
+  macos:
+    if: inputs.macos_arm64 || inputs.macos_x64
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'macos-15' || 'macos-15-intel' }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(format('[{0}{1}{2}]', inputs.macos_arm64 && '"arm64"' || '', (inputs.macos_arm64 && inputs.macos_x64) && ',' || '', inputs.macos_x64 && '"x64"' || '')) }}
     env:
-      CHROMIUM_GIT_COOKIE: ${{ secrets.CHROMIUM_GIT_COOKIE }}
-      CHROMIUM_GIT_COOKIE_WINDOWS_STRING: ${{ secrets.CHROMIUM_GIT_COOKIE_WINDOWS_STRING }}
-      GCLIENT_EXTRA_ARGS: '--custom-var=checkout_win=True'
-      TARGET_OS: 'win'
-      ELECTRON_DEPOT_TOOLS_WIN_TOOLCHAIN: '1'
-    outputs:
-      build-image-sha: ${{ needs.setup.outputs.build-image-sha}}
+      TARGET_CPU: ${{ matrix.arch }}
+      PLATFORM_KEY: macos-${{ matrix.arch }}
     steps:
-    - name: Checkout Electron
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        path: src/electron
-        fetch-depth: 0
-        ref: ${{ github.event.pull_request.head.sha }}
-    - name: Checkout & Sync & Save
-      uses: ./src/electron/.github/actions/checkout
-      with:
-        generate-sas-token: 'true'
-        target-platform: win
+      - name: Record start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
 
-  # Build the patched siso binary for each CI build host (windows-amd64,
-  # linux-amd64, darwin-arm64) in parallel with the checkout jobs. Each host is
-  # a separate job so a cache miss or re-run for one host only blocks that
-  # host's build jobs. The build jobs download the host-matching artifact and
-  # use it via SISO_PATH.
-  build-siso-macos:
-    needs: setup
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    uses: ./.github/workflows/pipeline-segment-build-siso.yml
-    permissions:
-      contents: read
-    with:
-      host: darwin-arm64
+      - name: Free disk space
+        run: |
+          df -h /
+          echo "Logical CPUs: $(sysctl -n hw.ncpu), RAM: $(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
+          xcodebuild -version
+          xcrun --show-sdk-version
+          dev_dir="$(xcode-select -p)"
+          current="$(cd "$dev_dir/../.." && pwd -P)"
+          echo "Selected Xcode: $current"
+          for x in /Applications/Xcode*.app; do
+            [ -L "$x" ] && continue
+            [ -e "$x" ] || continue
+            [ "$(cd "$x" && pwd -P)" = "$current" ] && continue
+            echo "Removing $x"; sudo rm -rf "$x" || true
+          done
+          # Remove unused iOS/watchOS/tvOS/xrOS platforms and simulator runtimes
+          sudo rm -rf \
+            /Library/Developer/CoreSimulator \
+            ~/Library/Developer/CoreSimulator \
+            /System/Library/AssetsV2/com_apple_MobileAsset_iOSSimulatorRuntime \
+            /System/Library/AssetsV2/com_apple_MobileAsset_xrOSSimulatorRuntime \
+            /System/Library/AssetsV2/com_apple_MobileAsset_watchOSSimulatorRuntime \
+            /System/Library/AssetsV2/com_apple_MobileAsset_appleTVOSSimulatorRuntime \
+            "$dev_dir/Platforms/AppleTVOS.platform" \
+            "$dev_dir/Platforms/AppleTVSimulator.platform" \
+            "$dev_dir/Platforms/iPhoneOS.platform" \
+            "$dev_dir/Platforms/iPhoneSimulator.platform" \
+            "$dev_dir/Platforms/WatchOS.platform" \
+            "$dev_dir/Platforms/WatchSimulator.platform" \
+            "$dev_dir/Platforms/XROS.platform" \
+            "$dev_dir/Platforms/XRSimulator.platform" \
+            "$dev_dir/Platforms/DriverKit.platform" \
+            /Users/runner/Library/Android \
+            /Users/runner/.dotnet \
+            /Users/runner/hostedtoolcache/CodeQL || true
+          df -h /
 
-  build-siso-linux:
-    needs: setup
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    uses: ./.github/workflows/pipeline-segment-build-siso.yml
-    permissions:
-      contents: read
-    with:
-      host: linux-amd64
+      - name: Configure git
+        run: |
+          git config --global core.autocrlf false
+          git config --global user.name "Electron Custom CI"
+          git config --global user.email "ci@electron.local"
 
-  build-siso-windows:
-    needs: setup
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    uses: ./.github/workflows/pipeline-segment-build-siso.yml
-    permissions:
-      contents: read
-    with:
-      host: windows-amd64
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
 
-  # GN Check Jobs
-  macos-gn-check:
-    uses: ./.github/workflows/pipeline-segment-electron-gn-check.yml
-    permissions:
-      contents: read
-    needs: checkout-macos
-    with:
-      target-platform: macos
-      target-archs: x64 arm64
-      check-runs-on: macos-15
-    secrets: inherit
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
-  linux-gn-check:
-    uses: ./.github/workflows/pipeline-segment-electron-gn-check.yml
-    permissions:
-      contents: read
-    needs: checkout-linux
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    with:
-      target-platform: linux
-      target-archs: x64 arm64
-      check-runs-on: electron-arc-centralus-linux-amd64-8core
-      check-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-    secrets: inherit
+      - name: Checkout Electron source
+        uses: actions/checkout@v4
+        with:
+          path: src/electron
+          fetch-depth: 50
+          fetch-tags: true
 
-  windows-gn-check:
-    uses: ./.github/workflows/pipeline-segment-electron-gn-check.yml
-    permissions:
-      contents: read
-    needs: checkout-windows
-    with:
-      target-platform: win
-      target-archs: x64 arm64
-      check-runs-on: electron-arc-centralus-linux-amd64-8core
-      check-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-windows.outputs.build-image-sha }}","options":"--user root --device /dev/fuse --cap-add SYS_ADMIN --umask 0022","volumes":["/mnt/win-cache:/mnt/win-cache"]}'
-    secrets: inherit
+      - name: Ensure .git/packed-refs exists
+        run: |
+          git -C src/electron pack-refs --all
+          test -f src/electron/.git/packed-refs
 
-  # Build Jobs - These cascade into testing jobs
-  #
-  # Pull requests run a reduced macOS test matrix: the x64 legs and the mas
-  # legs each run one shard over an allowlist (script/macos-*-spec-allowlist.txt)
-  # while darwin arm64 runs the whole suite. The whole suite runs on every leg
-  # for pushes to main and release branches, for roller/ PRs and for PRs
-  # carrying the run-full-macos label (labels are read from the event that
-  # started the run, so add the label before the next push).
-  macos-x64:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-test.yml
-    needs: [checkout-macos, build-siso-macos]
-    with:
-      build-runs-on: macos-15-xlarge
-      test-runs-on: macos-15-large
-      target-platform: macos
-      target-arch: x64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-      enable-ssh: ${{ inputs.enable-ssh || false }}
-      full-macos-tests: ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'roller/') || contains(github.event.pull_request.labels.*.name, 'run-full-macos') }}
-    secrets: inherit
-  
-  # macos-arm64, linux-x64, and windows-x64 carry the clang-tidy legs. When a
-  # change touches no native code (per setup's native filter), run-clang-tidy
-  # skips the clang-tidy job inside the reusable workflow - like the lint
-  # skip above, the check is still reported as skipped, which branch
-  # protection treats as satisfied.
-  macos-arm64:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-tidy-and-test.yml
-    needs: [setup, checkout-macos, build-siso-macos]
-    with:
-      build-runs-on: macos-15-xlarge
-      clang-tidy-runs-on: macos-15-xlarge
-      run-clang-tidy: ${{ needs.setup.outputs.native == 'true' }}
-      test-runs-on: macos-15
-      target-platform: macos
-      target-arch: arm64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-      enable-ssh: ${{ inputs.enable-ssh || false }}
-      full-macos-tests: ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'roller/') || contains(github.event.pull_request.labels.*.name, 'run-full-macos') }}
-    secrets: inherit
+      - name: Cache depot_tools
+        id: cache_tools
+        uses: actions/cache@v4
+        with:
+          path: depot_tools
+          key: depot-tools-${{ runner.os }}-${{ runner.arch }}-v4
 
-  linux-x64:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-tidy-and-test-and-nan.yml
-    needs: [setup, checkout-linux, build-siso-linux]
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    with:
-      build-runs-on: electron-arc-centralus-linux-amd64-32core
-      clang-tidy-runs-on: electron-arc-centralus-linux-amd64-8core
-      run-clang-tidy: ${{ needs.setup.outputs.native == 'true' }}
-      test-runs-on: electron-arc-centralus-linux-amd64-4core
-      build-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-      clang-tidy-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-      test-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --privileged --init --umask 0022"}'
-      target-platform: linux
-      target-arch: x64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-    secrets: inherit
+      - name: Download depot_tools
+        if: steps.cache_tools.outputs.cache-hit != 'true'
+        run: |
+          git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git depot_tools
 
-  linux-x64-asan:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-test.yml
-    needs: [checkout-linux, build-siso-linux]
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    with:
-      build-runs-on: electron-arc-centralus-linux-amd64-32core
-      test-runs-on: electron-arc-centralus-linux-amd64-4core
-      build-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-      test-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --privileged --init --umask 0022"}'
-      target-platform: linux
-      target-arch: x64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-      is-asan: true
-    secrets: inherit
+      - name: Bootstrap depot_tools
+        run: |
+          rm -f "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          "$GITHUB_WORKSPACE/depot_tools/update_depot_tools"
+          touch "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+          test -f "$GITHUB_WORKSPACE/depot_tools/python3_bin_reldir.txt"
 
-  linux-x64-ubsan:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-test.yml
-    needs: [checkout-linux, build-siso-linux]
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    with:
-      build-runs-on: electron-arc-centralus-linux-amd64-32core
-      test-runs-on: electron-arc-centralus-linux-amd64-4core
-      build-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-      test-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --privileged --init --umask 0022"}'
-      target-platform: linux
-      target-arch: x64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-      is-ubsan: true
-    secrets: inherit
-  
-  linux-arm64:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-test.yml
-    needs: [checkout-linux, build-siso-linux]
-    if: ${{ needs.setup.outputs.src == 'true' }}
-    with:
-      build-runs-on: electron-arc-centralus-linux-amd64-32core
-      test-runs-on: ubuntu-22.04-arm
-      build-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --umask 0022","volumes":["/mnt/cross-instance-cache:/mnt/cross-instance-cache"]}'
-      test-container: '{"image":"ghcr.io/electron/test:arm64v8-${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --privileged --init"}'
-      target-platform: linux
-      target-arch: arm64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-    secrets: inherit
-    
-  test-linux-arm64-64k:
-    uses: ./.github/workflows/pipeline-segment-electron-test-64k.yml
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    needs: [checkout-linux, linux-arm64]
-    with:
-      test-runs-on: ubuntu-22.04-arm
-      test-container: '{"image":"ghcr.io/electron/test:arm64v8-${{ needs.checkout-linux.outputs.build-image-sha }}","options":"--user root --privileged --init"}'
-    secrets: inherit
+      - name: Set up sccache
+        if: inputs.use_sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
 
-  windows-x64:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-tidy-and-test.yml
-    needs: [setup, checkout-windows, build-siso-windows]
-    if: ${{ needs.setup.outputs.src == 'true' && !inputs.skip-windows }}
-    with:
-      build-runs-on: garm-windows-x64-32core
-      clang-tidy-runs-on: electron-arc-centralus-linux-amd64-8core
-      run-clang-tidy: ${{ needs.setup.outputs.native == 'true' }}
-      test-runs-on: windows-latest
-      clang-tidy-container: '{"image":"ghcr.io/electron/build:${{ needs.checkout-windows.outputs.build-image-sha }}","options":"--user root --device /dev/fuse --cap-add SYS_ADMIN --umask 0022","volumes":["/mnt/win-cache:/mnt/win-cache"]}'
-      target-platform: win
-      target-arch: x64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-    secrets: inherit
+      - name: Write .gclient config
+        run: |
+          cat > "$GITHUB_WORKSPACE/.gclient" << EOF
+          solutions = [
+            {
+              "name": "src/electron",
+              "url": "https://github.com/${GITHUB_REPOSITORY}.git",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {
+                "checkout_pgo_profiles": False,
+                "checkout_clang_tidy": False,
+                "use_mtime_cache": False,
+                "apply_patches": False,
+              },
+            },
+          ]
+          EOF
+          cat "$GITHUB_WORKSPACE/.gclient"
 
-  windows-arm64:
-    permissions:
-      contents: read
-      issues: read
-      pull-requests: read
-    uses: ./.github/workflows/pipeline-electron-build-and-test.yml
-    needs: [checkout-windows, build-siso-windows]
-    if: ${{ needs.setup.outputs.src == 'true' && !inputs.skip-windows }}
-    with:
-      build-runs-on: garm-windows-x64-32core
-      test-runs-on: windows-11-arm
-      target-platform: win
-      target-arch: arm64
-      is-release: false
-      gn-build-type: testing
-      generate-symbols: false
-      upload-to-storage: '0'
-    secrets: inherit
+      - name: Sync Chromium and dependencies (gclient sync)
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          for i in 1 2 3; do
+            extra=""
+            [ "$i" -gt 1 ] && extra="--reset --force"
+            gclient sync --no-history --nohooks $extra && exit 0
+            echo "::warning::gclient sync failed (attempt $i)"
+            sleep 60
+          done
+          exit 1
 
-  gha-done:
-    name: GitHub Actions Completed
+      - name: Apply Electron patches
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          python3 src/electron/script/apply_all_patches.py src/electron/patches/config.json
+
+      - name: Run gclient hooks (gclient runhooks)
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          gclient runhooks
+
+      - name: Generate GN build files
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          export CHROMIUM_BUILDTOOLS_PATH="$GITHUB_WORKSPACE/src/buildtools"
+          cd "$GITHUB_WORKSPACE/src"
+          mkdir -p out/Release
+          cat > out/Release/args.gn << EOF
+          import("//electron/build/args/release.gn")
+          override_electron_version = "${ELECTRON_VERSION}"
+          target_cpu = "${TARGET_CPU}"
+          is_debug = false
+          symbol_level = 0
+          blink_symbol_level = 0
+          v8_symbol_level = 0
+          media_use_ffmpeg = true
+          chrome_pgo_phase = 0
+          v8_builtins_profiling_log_file = ""
+          use_thin_lto = false
+          use_siso = false
+          enable_dsyms = false
+          enable_precompiled_headers = false
+          treat_warnings_as_errors = false
+          EOF
+          if [ "${{ inputs.use_sccache }}" = "true" ]; then
+            echo 'cc_wrapper = "sccache"' >> out/Release/args.gn
+          fi
+          cat out/Release/args.gn
+          gn gen out/Release
+          gn check out/Release //electron:electron_lib
+
+      - name: Build time budget
+        id: budget
+        run: bash src/electron/.github/scripts/ci-build-budget.sh
+
+      - name: Build Electron
+        id: build
+        timeout-minutes: ${{ fromJSON(steps.budget.outputs.minutes) }}
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          export CHROMIUM_BUILDTOOLS_PATH="$GITHUB_WORKSPACE/src/buildtools"
+          cd "$GITHUB_WORKSPACE/src"
+          rm -f "$RUNNER_TEMP/build-exit"
+          rc=0
+          autoninja -C out/Release electron || rc=$?
+          echo "$rc" > "$RUNNER_TEMP/build-exit"
+          exit "$rc"
+
+      - name: Check for time limit
+        id: time_limit
+        if: always() && steps.build.outcome == 'failure'
+        run: bash src/electron/.github/scripts/ci-time-limit.sh
+
+      - name: Upload time limit marker
+        if: always() && steps.time_limit.outputs.reached == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: timeout-${{ env.PLATFORM_KEY }}
+          path: ${{ runner.temp }}/time-limit-marker
+          retention-days: 3
+
+      - name: sccache stats
+        if: always() && inputs.use_sccache
+        run: bash src/electron/.github/scripts/sccache-stats.sh
+
+      - name: Package distribution
+        run: |
+          export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+          export CHROMIUM_BUILDTOOLS_PATH="$GITHUB_WORKSPACE/src/buildtools"
+          cd "$GITHUB_WORKSPACE/src"
+          nm -gU "out/Release/Electron.app/Contents/Frameworks/Electron Framework.framework/Electron Framework" \
+            | grep -E 'electron_external_video_(create|push_frame|push_gpu_frame|destroy)'
+          autoninja -C out/Release electron:electron_dist_zip
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          pkg="$GITHUB_WORKSPACE/output/electron-${ELECTRON_TAG}-darwin-${TARGET_CPU}.zip"
+          cp out/Release/dist.zip "$pkg"
+          unzip -l "$pkg" | grep -q 'electron_external_video.h'
+          ls -lh "$pkg"
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-macos-${{ matrix.arch }}
+          path: output/*.zip
+          retention-days: 3
+          compression-level: 0
+
+  release:
+    name: Publish release
+    needs: [windows, linux, macos]
+    if: always() && inputs.release
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    needs: [docs-only, checkout-macos, checkout-linux, checkout-windows, macos-x64, macos-arm64, linux-x64, linux-x64-asan, linux-x64-ubsan, linux-arm64, build-siso-macos, build-siso-linux, build-siso-windows, windows-x64, windows-arm64]
-    if: always() && github.repository == 'electron/electron'
+    outputs:
+      release_tag: ${{ steps.publish.outputs.release_tag }}
     steps:
-    - name: Fail if any needed job failed or was cancelled
-      if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-      run: exit 1
-    - name: GitHub Actions Jobs Done
-      run: |
-        echo "All GitHub Actions Jobs are done"
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: dist
+
+      - name: Publish
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REQUESTED: >-
+            ${{ inputs.windows_x64 && 'windows-x64' || '' }}
+            ${{ inputs.windows_arm64 && 'windows-arm64' || '' }}
+            ${{ inputs.linux_x64 && 'linux-x64' || '' }}
+            ${{ inputs.macos_arm64 && 'macos-arm64' || '' }}
+            ${{ inputs.macos_x64 && 'macos-x64' || '' }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          shopt -s nullglob
+          ls -laR dist 2>/dev/null || true
+          sha=${GITHUB_SHA::7}
+          for p in $REQUESTED; do
+            case $p in
+              windows-*) result=$WINDOWS_RESULT ;;
+              linux-*) result=$LINUX_RESULT ;;
+              *) result=$MACOS_RESULT ;;
+            esac
+            if [ -d "dist/electron-$p" ]; then
+              echo "- $p: built ($sha)"
+            elif [ -d "dist/timeout-$p" ] || [ "$result" = cancelled ]; then
+              echo "- $p: time limit reached, continued in the next run"
+            else
+              echo "- $p: build failed ($RUN_URL)"
+            fi
+          done > lines.txt
+          cat lines.txt
+          files=(dist/electron-*/*.zip)
+          if [ -z "$RELEASE_TAG" ]; then
+            if [ ${#files[@]} -eq 0 ]; then
+              echo "No packages to publish yet"
+              exit 0
+            fi
+            tag="electron-${ELECTRON_TAG}-custom-$(date -u +%Y.%m.%d-%H%M)"
+            { echo "Electron ${ELECTRON_TAG} custom build ($sha)"; echo; cat lines.txt; } > notes.txt
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$tag" --notes-file notes.txt "${files[@]}"
+          else
+            tag=$RELEASE_TAG
+            body=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+            if [ ${#files[@]} -gt 0 ]; then
+              gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+            fi
+            pattern="^- ($(echo $REQUESTED | tr ' ' '|'))[: ]"
+            { printf '%s\n' "$body" | grep -vE "$pattern" || true; cat lines.txt; } > notes.txt
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --notes-file notes.txt > /dev/null
+          fi
+          cat notes.txt
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+
+  continue:
+    name: Continue unfinished builds
+    needs: [windows, linux, macos, release]
+    if: always() && !cancelled() && inputs.use_sccache
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt }}
+          RELEASE_TAG: ${{ needs.release.outputs.release_tag || inputs.release_tag }}
+          RELEASE: ${{ inputs.release }}
+          WINDOWS_X64: ${{ inputs.windows_x64 }}
+          WINDOWS_ARM64: ${{ inputs.windows_arm64 }}
+          LINUX_X64: ${{ inputs.linux_x64 }}
+          MACOS_ARM64: ${{ inputs.macos_arm64 }}
+          MACOS_X64: ${{ inputs.macos_x64 }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          LINUX_RESULT: ${{ needs.linux.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+        run: |
+          names=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].name')
+          next() {
+            if [ "$1" = true ] && ! grep -qx "electron-$2" <<< "$names" &&
+               { grep -qx "timeout-$2" <<< "$names" || [ "$3" = cancelled ]; }; then
+              echo true
+            else
+              echo false
+            fi
+          }
+          x64=$(next "$WINDOWS_X64" windows-x64 "$WINDOWS_RESULT")
+          win_arm64=$(next "$WINDOWS_ARM64" windows-arm64 "$WINDOWS_RESULT")
+          linux=$(next "$LINUX_X64" linux-x64 "$LINUX_RESULT")
+          mac_arm64=$(next "$MACOS_ARM64" macos-arm64 "$MACOS_RESULT")
+          mac_x64=$(next "$MACOS_X64" macos-x64 "$MACOS_RESULT")
+          echo "Unfinished: windows_x64=$x64 windows_arm64=$win_arm64 linux_x64=$linux macos_arm64=$mac_arm64 macos_x64=$mac_x64"
+          if [ "$x64$win_arm64$linux$mac_arm64$mac_x64" = falsefalsefalsefalsefalse ]; then
+            exit 0
+          fi
+          if [ "$ATTEMPT" -ge "$MAX_RUNS" ]; then
+            echo "::error::Builds still unfinished after $MAX_RUNS runs"
+            exit 1
+          fi
+          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f windows_x64="$x64" -f windows_arm64="$win_arm64" \
+            -f linux_x64="$linux" -f macos_arm64="$mac_arm64" -f macos_x64="$mac_x64" \
+            -f use_sccache=true -f release="$RELEASE" -f release_tag="$RELEASE_TAG" \
+            -f attempt="$((ATTEMPT + 1))"
+          echo "::notice::Started run $((ATTEMPT + 1)) of at most $MAX_RUNS for unfinished builds"

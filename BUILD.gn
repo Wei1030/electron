@@ -635,6 +635,8 @@ source_set("electron_lib") {
     "//components/tracing:tracing_metrics",
     "//components/upload_list",
     "//components/user_prefs",
+    "//components/viz/common",
+    "//components/viz/common/resources:shared_image_format",
     "//components/viz/host",
     "//components/viz/service",
     "//components/webrtc",
@@ -648,10 +650,18 @@ source_set("electron_lib") {
     "//device/fido",
     "//device/fido/strings",
     "//gin",
+    "//gpu",
+    "//gpu/command_buffer/client",
+    "//gpu/command_buffer/common",
+    "//gpu/config",
     "//gpu/ipc/client",
+    "//gpu/ipc/common",
+    "//media",
+    "//media/capture:capture_lib",
     "//media/capture/mojom:video_capture",
     "//media/mojo/mojom",
     "//media/mojo/mojom:web_speech_recognition",
+    "//mojo/public/cpp/bindings",
     "//net:extras",
     "//net:net_resources",
     "//printing/buildflags",
@@ -661,6 +671,7 @@ source_set("electron_lib") {
     "//services/device/public/mojom",
     "//services/proxy_resolver:lib",
     "//services/tracing/public/cpp",
+    "//services/video_capture/public/mojom",
     "//services/video_capture/public/mojom:constants",
     "//services/viz/privileged/mojom/compositing",
     "//services/viz/public/mojom",
@@ -687,6 +698,8 @@ source_set("electron_lib") {
     "//ui/base/idle",
     "//ui/compositor",
     "//ui/events:dom_keycode_converter",
+    "//ui/gfx",
+    "//ui/gfx:memory_buffer",
     "//ui/gl",
     "//ui/native_theme",
     "//ui/shell_dialogs",
@@ -814,6 +827,8 @@ source_set("electron_lib") {
       "AuthenticationServices.framework",
       "AVFoundation.framework",
       "Carbon.framework",
+      "CoreFoundation.framework",
+      "IOSurface.framework",
       "LocalAuthentication.framework",
       "QuartzCore.framework",
       "Quartz.framework",
@@ -1908,6 +1923,7 @@ if (is_mac) {
     if (is_linux) {
       ldflags = [
         "-pie",
+        "-Wl,--export-dynamic-symbol=electron_external_video_*",
 
         # Required for exporting all symbols of libuv.
         "-Wl,--whole-archive",
@@ -2020,9 +2036,15 @@ group("licenses") {
   ]
 }
 
+copy("electron_external_video_header") {
+  sources = [ "shell/browser/external_video/electron_external_video.h" ]
+  outputs = [ "$root_build_dir/{{source_file_part}}" ]
+}
+
 dist_zip("electron_dist_zip") {
   data_deps = [
     ":electron_app",
+    ":electron_external_video_header",
     ":electron_version_file",
     ":licenses",
   ]
