@@ -589,8 +589,23 @@ jobs:
         run: |
           df -h /
           echo "Logical CPUs: $(sysctl -n hw.ncpu), RAM: $(( $(sysctl -n hw.memsize) / 1073741824 ))GB"
+          # Chromium 156 //build/modules requires macOS 26 SDK (DarwinFoundation*.modulemap);
+          # select the newest preinstalled Xcode 26.x before removing unused Xcodes.
+          best_xcode=""
+          for cand in /Applications/Xcode_26*.app; do
+            [ -L "$cand" ] && continue
+            [ -d "$cand/Contents/Developer" ] || continue
+            best_xcode="$cand"
+          done
+          if [ -n "$best_xcode" ]; then
+            echo "Selecting $best_xcode"
+            sudo xcode-select -s "$best_xcode/Contents/Developer"
+          fi
           xcodebuild -version
           xcrun --show-sdk-version
+          sdk_path="$(xcrun --show-sdk-path)"
+          echo "SDK path: $sdk_path"
+          ls -la "$sdk_path/usr/include/DarwinFoundation"*.modulemap || true
           dev_dir="$(xcode-select -p)"
           current="$(cd "$dev_dir/../.." && pwd -P)"
           echo "Selected Xcode: $current"
