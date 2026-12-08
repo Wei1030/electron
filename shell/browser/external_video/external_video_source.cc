@@ -75,7 +75,7 @@
 #include "ui/gfx/mac/io_surface.h"
 #endif
 
-#if defined(ARCH_CPU_X86_FAMILY) && !BUILDFLAG(IS_NACL)
+#if defined(ARCH_CPU_X86_FAMILY)
 #include <immintrin.h>
 #if defined(_MSC_VER)
 // Under clang-cl (_MSC_VER) without /arch:AVX2, <immintrin.h> omits AVX/AVX2
@@ -205,7 +205,7 @@ constexpr uint32_t MakeFourCC(char a, char b, char c, char d) {
 // (x86 AVX2 / SSE2 + ARM64 NEON STNP + generic scalar fallback).
 // ---------------------------------------------------------------------------
 
-#if defined(ARCH_CPU_X86_FAMILY) && !BUILDFLAG(IS_NACL)
+#if defined(ARCH_CPU_X86_FAMILY)
 
 __attribute__((target("avx2"))) void StreamCopyBytes_AVX2(const uint8_t* src,
                                                           uint8_t* dst,
