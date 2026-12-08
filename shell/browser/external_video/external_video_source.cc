@@ -1,5 +1,12 @@
 // Copyright (c) 2026. All rights reserved.
 
+#ifdef UNSAFE_BUFFERS_BUILD
+// Low-level SIMD plane copies, YUV stride arithmetic, and OS GPU surface
+// handling for the public C ABI in electron_external_video.h.
+#pragma allow_unsafe_buffers
+#pragma allow_unsafe_libc_calls
+#endif
+
 #define ELECTRON_EXTERNAL_VIDEO_IMPLEMENTATION
 #include "shell/browser/external_video/external_video_source.h"
 
@@ -15,6 +22,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/logging.h"
+#include "base/memory/raw_ptr_exclusion.h"
 #include "base/no_destructor.h"
 #include "base/strings/string_util.h"
 #include "base/synchronization/condition_variable.h"
@@ -790,7 +798,7 @@ media::VideoPixelFormat ToMediaVideoPixelFormat(SlotPixelFormat fmt) {
     case SlotPixelFormat::kNV12:
       return media::PIXEL_FORMAT_NV12;
     case SlotPixelFormat::kP010:
-      return media::PIXEL_FORMAT_P016LE;
+      return media::PIXEL_FORMAT_P010LE;
     case SlotPixelFormat::kBGRA8:
       // VideoResourceUpdater maps PIXEL_FORMAT_XRGB -> BGRA_8888 + opaque RGB,
       // avoiding unwanted transparency if a video SDK leaves Alpha == 0.
@@ -1290,7 +1298,7 @@ class ExternalVideoSource::SharedD3D12CopyUploader
   struct UploadBufferSlot {
     UINT64 capacity_bytes = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> upload_buffer;
-    uint8_t* cpu_ptr = nullptr;
+    RAW_PTR_EXCLUSION uint8_t* cpu_ptr = nullptr;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> cmd_allocator;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmd_list;
   };
@@ -3142,8 +3150,8 @@ bool ExternalVideoSource::PushGpuFrame(
       release_runner.Disarm();
       return false;
     }
-    pixmap.planes.emplace_back(static_cast<int>(stride),
-                               static_cast<int>(offset), stride * rows,
+    pixmap.planes.emplace_back(stride, offset,
+                               static_cast<uint64_t>(stride) * rows,
                                std::move(dup_fd));
   }
 

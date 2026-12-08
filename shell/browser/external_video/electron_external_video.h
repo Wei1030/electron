@@ -494,8 +494,14 @@ static inline int electron_external_video_push_yv12(
   const int c_stride = y_stride / 2;
   const int c_height = (height + 1) / 2;
   const uint8_t* y = buffer;
+#if defined(__clang__) && defined(UNSAFE_BUFFERS_BUILD)
+#pragma clang unsafe_buffer_usage begin
+#endif
   const uint8_t* v = y + (int64_t)y_stride * height;
   const uint8_t* u = v + (int64_t)c_stride * c_height;
+#if defined(__clang__) && defined(UNSAFE_BUFFERS_BUILD)
+#pragma clang unsafe_buffer_usage end
+#endif
   return electron_external_video_push_frame(source, y, y_stride, u, c_stride, v,
                                        c_stride, width, height, timestamp_us,
                                        color);
