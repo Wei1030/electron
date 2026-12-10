@@ -1428,7 +1428,7 @@ class ExternalVideoSource::SharedD3D12CopyUploader
 
       if (need_sync_gpu_wait) {
         if (d3d11_context4_ && d3d11_sync_fence_ &&
-            d3d11_sync_event_.IsValid()) {
+            d3d11_sync_event_.is_valid()) {
           const uint64_t candidate_fv = ++next_d3d11_sync_fv_;
           if (SUCCEEDED(d3d11_context4_->Signal(d3d11_sync_fence_.Get(),
                                                 candidate_fv))) {
@@ -1989,7 +1989,7 @@ class ExternalVideoSource::SharedD3D12CopyUploader
     base::win::ScopedHandle d3d11_sync_event(
         ::CreateEventW(nullptr, FALSE, FALSE, nullptr));
     Microsoft::WRL::ComPtr<ID3D11Query> d3d11_sync_query;
-    if (!d3d11_sync_fence || !d3d11_sync_event.IsValid()) {
+    if (!d3d11_sync_fence || !d3d11_sync_event.is_valid()) {
       D3D11_QUERY_DESC qd = {};
       qd.Query = D3D11_QUERY_EVENT;
       d3d11_device->CreateQuery(&qd, &d3d11_sync_query);
@@ -1997,7 +1997,7 @@ class ExternalVideoSource::SharedD3D12CopyUploader
 
     base::win::ScopedHandle fence_event(
         ::CreateEventW(nullptr, FALSE, FALSE, nullptr));
-    if (!fence_event.IsValid()) {
+    if (!fence_event.is_valid()) {
       return nullptr;
     }
 
@@ -4347,7 +4347,7 @@ void ExternalVideoSource::SubmitImportedGpuFrameOnSequence(
     const int32_t new_id = next_texture_buffer_id_++;
 
 #if BUILDFLAG(IS_WIN)
-    if (!payload->dxgi_nt_handle.IsValid()) {
+    if (!payload->dxgi_nt_handle.is_valid()) {
       return;
     }
     gfx::GpuMemoryBufferHandle gmb_handle(
