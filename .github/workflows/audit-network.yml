@@ -42,7 +42,7 @@ jobs:
   # Linux x64 — Audit (tcpdump DNS+SNI+HTTP+SYN) & Closed-Loop Verify (iptables+ipset+DNS)
   # =========================================================================
   linux-x64:
-    if: github.event_name != 'workflow_dispatch' || inputs.linux_x64
+    if: (github.event_name != 'workflow_dispatch' || inputs.linux_x64) && !startsWith(github.ref_name, 'net-audit-verify-win')
     name: Linux x64 (${{ github.event_name == 'workflow_dispatch' && inputs.mode || (startsWith(github.ref_name, 'net-audit-verify') && 'verify' || 'audit') }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -507,20 +507,30 @@ jobs:
           }
 
           # Start local pass-through / allowlist proxy (no TLS interception)
-          $proxyArgs = @($proxyScript, '--host', '127.0.0.1', '--port', '18080', '--mode', $mode, '--log', $proxyLog, '--stage-file', $stageFile)
+          $proxyMode = if ($mode -eq 'verify') { 'enforce' } else { 'audit' }
+          $proxyErrLog = Join-Path $reportDir "proxy-windows-$mode.stderr.log"
+          $proxyArgs = @($proxyScript, '--host', '127.0.0.1', '--port', '18080', '--mode', $proxyMode, '--log', $proxyLog, '--stage-file', $stageFile)
           if ($mode -eq 'verify') {
             $proxyArgs += @('--allowlist', $allowlist)
           }
-          $proxyProc = Start-Process -FilePath 'python' -ArgumentList $proxyArgs -PassThru -WindowStyle Hidden
+          $proxyProc = Start-Process -FilePath 'python' -ArgumentList $proxyArgs -RedirectStandardError $proxyErrLog -PassThru -WindowStyle Hidden
           Start-Sleep -Seconds 2
+          if ($proxyProc.HasExited) {
+            if (Test-Path $proxyErrLog) { Get-Content $proxyErrLog }
+            throw "Audit/enforce proxy exited prematurely with code $($proxyProc.ExitCode)"
+          }
 
-          # Self-test proxy in verify mode: example.com MUST return 403!
+          # Self-test proxy in verify mode: example.com MUST be blocked (403) AND github.com MUST succeed!
           if ($mode -eq 'verify') {
-            $code = & curl.exe -s -o NUL -w '%{http_code}' -x http://127.0.0.1:18080 --max-time 5 https://example.com
-            Write-Host "Verify self-test example.com status=$code"
-            if ($code -eq '200') {
-              Write-Error "ERROR: example.com was NOT blocked by enforce proxy!"
-              exit 1
+            $blockedCode = & curl.exe -s -o NUL -w '%{http_code}' -x http://127.0.0.1:18080 --max-time 10 https://example.com
+            Write-Host "Verify self-test example.com status=$blockedCode"
+            if ($blockedCode -eq '200') {
+              throw "ERROR: example.com was NOT blocked by enforce proxy!"
+            }
+            $allowCode = & curl.exe -sI -o NUL -w '%{http_code}' -x http://127.0.0.1:18080 --max-time 15 https://github.com
+            Write-Host "Verify self-test github.com status=$allowCode"
+            if ($allowCode -eq '000' -or $allowCode -eq '403') {
+              throw "ERROR: allowlisted github.com failed through enforce proxy (status=$allowCode)!"
             }
             if (Test-Path $proxyLog) { Clear-Content $proxyLog }
           }
