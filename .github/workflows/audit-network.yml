@@ -5,7 +5,7 @@
 # Does NOT modify or trigger build.yml, does NOT run ninja compilation, and does NOT publish releases.
 
 name: Audit Build Network (Electron v45.6.1)
-run-name: Audit Build Network (${{ inputs.mode }}, Win=${{ inputs.windows_x64 }}, Linux=${{ inputs.linux_x64 }})
+run-name: Audit Build Network (${{ github.event_name == 'workflow_dispatch' && inputs.mode || github.ref_name }})
 
 on:
   workflow_dispatch:
@@ -25,10 +25,14 @@ on:
         description: Run on Linux x64
         type: boolean
         default: true
+  push:
+    tags:
+      - 'net-audit-*'
 
 env:
   ELECTRON_TAG: v45.6.1
   ELECTRON_VERSION: 45.6.1
+  AUDIT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || (startsWith(github.ref_name, 'net-audit-verify') && 'verify' || 'audit') }}
   AUTONINJA_USE_SISO: '0'
   HUSKY: '0'
   PYTHONIOENCODING: UTF-8
@@ -38,8 +42,8 @@ jobs:
   # Linux x64 — Audit (tcpdump DNS+SNI+HTTP+SYN) & Closed-Loop Verify (iptables+ipset+DNS)
   # =========================================================================
   linux-x64:
-    if: inputs.linux_x64
-    name: Linux x64 (${{ inputs.mode }})
+    if: github.event_name != 'workflow_dispatch' || inputs.linux_x64
+    name: Linux x64 (${{ github.event_name == 'workflow_dispatch' && inputs.mode || (startsWith(github.ref_name, 'net-audit-verify') && 'verify' || 'audit') }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -118,7 +122,7 @@ jobs:
       # MODE = audit: Capture each stage cleanly with tcpdump
       # ---------------------------------------------------------------------
       - name: Run staged capture (Linux x64)
-        if: inputs.mode == 'audit'
+        if: env.AUDIT_MODE == 'audit'
         shell: bash
         run: |
           set -euo pipefail
@@ -214,7 +218,7 @@ jobs:
           run_stage "05_gn_gen" stage_gn_gen
 
       - name: Parse Linux capture & summarize
-        if: always() && inputs.mode == 'audit'
+        if: always() && env.AUDIT_MODE == 'audit'
         run: |
           python3 "$BUILD_ROOT/src/electron/.github/scripts/net-audit-parse.py" \
             --platform linux-x64 \
@@ -229,7 +233,7 @@ jobs:
       # MODE = verify: Kernel-enforced iptables + ipset + DNS allowlist for UID `builder`
       # ---------------------------------------------------------------------
       - name: Closed-loop verification under kernel firewall (Linux x64)
-        if: inputs.mode == 'verify'
+        if: env.AUDIT_MODE == 'verify'
         shell: bash
         run: |
           set -euo pipefail
@@ -401,7 +405,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: net-audit-linux-${{ inputs.mode }}
+          name: net-audit-linux-${{ env.AUDIT_MODE }}
           path: ${{ runner.temp }}/net-audit/report
           retention-days: 7
 
@@ -409,8 +413,8 @@ jobs:
   # Windows x64 — Audit (pktmon DNS+TCPSYN + audit proxy) & Closed-Loop Verify
   # =========================================================================
   windows-x64:
-    if: inputs.windows_x64
-    name: Windows x64 (${{ inputs.mode }})
+    if: github.event_name != 'workflow_dispatch' || inputs.windows_x64
+    name: Windows x64 (${{ github.event_name == 'workflow_dispatch' && inputs.mode || (startsWith(github.ref_name, 'net-audit-verify') && 'verify' || 'audit') }})
     runs-on: windows-2025-vs2026
     timeout-minutes: 120
     env:
@@ -478,11 +482,11 @@ jobs:
           ]
           "@ | Set-Content -Path .gclient -Encoding ASCII
 
-      - name: Run Windows x64 ${{ inputs.mode }} (pktmon + audit/enforce proxy)
+      - name: Run Windows x64 audit/verify (pktmon + audit/enforce proxy)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $mode = '${{ inputs.mode }}'
+          $mode = $env:AUDIT_MODE
           $auditRoot = Join-Path $env:RUNNER_TEMP 'net-audit'
           $pcapDir = Join-Path $auditRoot 'pcaps'
           $reportDir = Join-Path $auditRoot 'report'
@@ -677,6 +681,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: net-audit-windows-${{ inputs.mode }}
+          name: net-audit-windows-${{ env.AUDIT_MODE }}
           path: ${{ runner.temp }}/net-audit/report
           retention-days: 7
