@@ -245,13 +245,12 @@ jobs:
 
           # Create isolated unprivileged build user so GitHub Runner UID is unaffected.
           sudo useradd -m -s /bin/bash builder
+          sudo chmod a+rx /home/runner /home/runner/work /home/runner/work/electron /home/runner/work/electron/electron 2>/dev/null || true
           sudo chown -R builder:builder "$BUILD_ROOT"
-          sudo mkdir -p "$GITHUB_WORKSPACE/depot_tools_parent"
-          sudo chown -R builder:builder "$GITHUB_WORKSPACE/depot_tools_parent"
-          sudo -u builder git config --global core.autocrlf false
-          sudo -u builder git config --global user.name "Electron Verify"
-          sudo -u builder git config --global user.email "verify@electron.local"
-          sudo -u builder git config --global --add safe.directory '*'
+          (cd /tmp && sudo -u builder git config --global core.autocrlf false)
+          (cd /tmp && sudo -u builder git config --global user.name "Electron Verify")
+          (cd /tmp && sudo -u builder git config --global user.email "verify@electron.local")
+          (cd /tmp && sudo -u builder git config --global --add safe.directory '*')
 
           # Determine upstream DNS (systemd-resolved stub or resolv.conf)
           UPSTREAM_DNS="127.0.0.53"
@@ -274,6 +273,7 @@ jobs:
             sudo iptables -F OUTPUT 2>/dev/null || true
             sudo ip6tables -F OUTPUT 2>/dev/null || true
             sudo kill "$DNS_PID" 2>/dev/null || true
+            sudo chown -R "$(id -u):$(id -g)" "$BUILD_ROOT/src/electron/.git" 2>/dev/null || true
           }
           trap cleanup_fw EXIT
 
@@ -414,7 +414,7 @@ jobs:
   # Windows x64 — Audit (pktmon DNS+TCPSYN + audit proxy) & Closed-Loop Verify
   # =========================================================================
   windows-x64:
-    if: github.event_name != 'workflow_dispatch' || inputs.windows_x64
+    if: (github.event_name != 'workflow_dispatch' || inputs.windows_x64) && !startsWith(github.ref_name, 'net-audit-verify-linux')
     name: Windows x64 (${{ github.event_name == 'workflow_dispatch' && inputs.mode || (startsWith(github.ref_name, 'net-audit-verify') && 'verify' || 'audit') }})
     runs-on: windows-2025-vs2026
     timeout-minutes: 120
