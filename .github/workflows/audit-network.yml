@@ -76,6 +76,7 @@ jobs:
       - name: Checkout Electron source (preinstalled)
         uses: actions/checkout@v4
         with:
+          ref: custom-v45.6.1
           path: src/electron
           fetch-depth: 50
           fetch-tags: true
@@ -439,6 +440,7 @@ jobs:
       - name: Checkout Electron source (preinstalled)
         uses: actions/checkout@v4
         with:
+          ref: custom-v45.6.1
           path: src/electron
           fetch-depth: 50
           fetch-tags: true
