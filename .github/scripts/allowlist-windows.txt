@@ -1,0 +1,32 @@
+# Strict FQDN allowlist for Electron v45.6.1 (Chromium 156.0.8078.129) — Windows x64
+# Captured in Phase 1 run 51286949457 (excluding preinstalled VS / Windows SDK / Node prerequisites)
+# Port: TCP 443 (HTTPS) only.
+
+# 1. Google Git source repositories (*.googlesource.com)
+chromium.googlesource.com
+aomedia.googlesource.com
+boringssl.googlesource.com
+dawn.googlesource.com
+pdfium.googlesource.com
+quiche.googlesource.com
+skia.googlesource.com
+swiftshader.googlesource.com
+webrtc.googlesource.com
+
+# 2. Electron & GitHub source dependencies
+github.com
+
+# 3. CIPD / GCS / vpython toolchains & binary artifacts
+chrome-infra-packages.appspot.com
+storage.googleapis.com
+www.googleapis.com
+us-python.pkg.dev
+
+# 4. Node.js / Yarn / Electron hooks
+nodejs.org
+registry.yarnpkg.com
+dev-cdn-experimental.electronjs.org
+downloads.sentry-cdn.com
+
+# 5. Optional depot_tools telemetry (safe to block on corporate firewall / DEPOT_TOOLS_METRICS=0)
+cit-cli-metrics.appspot.com
