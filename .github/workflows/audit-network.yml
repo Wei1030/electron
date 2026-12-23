@@ -1,0 +1,682 @@
+# Audits all network domains accessed when preparing/syncing/generating Electron v45.6.1
+# on Windows x64 and Linux x64 (excluding preinstalled OS/SDK prerequisites), and supports
+# closed-loop enforcement verification against the captured domain allowlist.
+#
+# Does NOT modify or trigger build.yml, does NOT run ninja compilation, and does NOT publish releases.
+
+name: Audit Build Network (Electron v45.6.1)
+run-name: Audit Build Network (${{ inputs.mode }}, Win=${{ inputs.windows_x64 }}, Linux=${{ inputs.linux_x64 }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'audit = capture all domains; verify = closed-loop strict allowlist verification'
+        type: choice
+        default: audit
+        options:
+          - audit
+          - verify
+      windows_x64:
+        description: Run on Windows x64
+        type: boolean
+        default: true
+      linux_x64:
+        description: Run on Linux x64
+        type: boolean
+        default: true
+
+env:
+  ELECTRON_TAG: v45.6.1
+  ELECTRON_VERSION: 45.6.1
+  AUTONINJA_USE_SISO: '0'
+  HUSKY: '0'
+  PYTHONIOENCODING: UTF-8
+
+jobs:
+  # =========================================================================
+  # Linux x64 — Audit (tcpdump DNS+SNI+HTTP+SYN) & Closed-Loop Verify (iptables+ipset+DNS)
+  # =========================================================================
+  linux-x64:
+    if: inputs.linux_x64
+    name: Linux x64 (${{ inputs.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space & install audit tools (preinstalled)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/share/powershell \
+                      /usr/share/swift /usr/local/julia* /opt/microsoft || true
+          sudo docker image prune --all --force > /dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tcpdump ipset iptables dnsutils curl > /dev/null
+          df -h / /mnt || true
+
+      - name: Configure git
+        run: |
+          git config --global core.autocrlf false
+          git config --global user.name "Electron Network Audit"
+          git config --global user.email "audit@electron.local"
+
+      - name: Set up Python 3.11 (preinstalled)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js 22 (preinstalled)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Checkout Electron source (preinstalled)
+        uses: actions/checkout@v4
+        with:
+          path: src/electron
+          fetch-depth: 50
+          fetch-tags: true
+
+      - name: Place build root on larger disk
+        run: |
+          git -C src/electron pack-refs --all
+          test -f src/electron/.git/packed-refs
+          root_free=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          mnt_free=$(df --output=avail -BG /mnt 2>/dev/null | tail -1 | tr -dc '0-9' || true)
+          if [ "${mnt_free:-0}" -gt "$root_free" ]; then
+            sudo mkdir -p /mnt/electron/src
+            sudo chown -R "$(id -u):$(id -g)" /mnt/electron
+            mv "$GITHUB_WORKSPACE/src/electron" /mnt/electron/src/electron
+            rmdir "$GITHUB_WORKSPACE/src"
+            ln -s /mnt/electron/src "$GITHUB_WORKSPACE/src"
+            echo "BUILD_ROOT=/mnt/electron" >> "$GITHUB_ENV"
+          else
+            echo "BUILD_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+          mkdir -p "$RUNNER_TEMP/net-audit/pcaps" "$RUNNER_TEMP/net-audit/report"
+
+      - name: Write .gclient config
+        run: |
+          cat > "$BUILD_ROOT/.gclient" << EOF
+          solutions = [
+            {
+              "name": "src/electron",
+              "url": "https://github.com/${GITHUB_REPOSITORY}.git",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {
+                "checkout_pgo_profiles": False,
+                "checkout_clang_tidy": False,
+                "use_mtime_cache": False,
+                "apply_patches": False,
+              },
+            },
+          ]
+          EOF
+
+      # ---------------------------------------------------------------------
+      # MODE = audit: Capture each stage cleanly with tcpdump
+      # ---------------------------------------------------------------------
+      - name: Run staged capture (Linux x64)
+        if: inputs.mode == 'audit'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PCAP_DIR="$RUNNER_TEMP/net-audit/pcaps"
+          # BPF: DNS (53), all outbound TCP SYN, TLS ClientHello on 443, HTTP requests on 80.
+          BPF='port 53 or (tcp[tcpflags] & tcp-syn != 0) or (ip and tcp dst port 443 and tcp[((tcp[12:1] & 0xf0) >> 2):1] = 0x16) or (ip and tcp dst port 80 and (tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x47455420 or tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x48454144 or tcp[((tcp[12:1] & 0xf0) >> 2):4] = 0x504f5354))'
+
+          run_stage() {
+            local stage="$1"
+            shift
+            echo "========== STAGE: $stage =========="
+            sudo tcpdump -i any -s 512 -U -w "$PCAP_DIR/${stage}.pcap" "$BPF" >/dev/null 2>&1 &
+            local tpid=$!
+            sleep 1
+            local rc=0
+            "$@" || rc=$?
+            sleep 1
+            sudo kill -INT "$tpid" 2>/dev/null || true
+            wait "$tpid" 2>/dev/null || true
+            ls -lh "$PCAP_DIR/${stage}.pcap" || true
+            return "$rc"
+          }
+
+          # Stage 1: depot_tools (cold download + bootstrap)
+          stage_depot_tools() {
+            git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$GITHUB_WORKSPACE/depot_tools"
+            "$GITHUB_WORKSPACE/depot_tools/update_depot_tools"
+            touch "$GITHUB_WORKSPACE/depot_tools/.disable_auto_update"
+            test -f "$GITHUB_WORKSPACE/depot_tools/python3_bin_reldir.txt"
+          }
+          run_stage "01_depot_tools" stage_depot_tools
+
+          # Stage 2: gclient sync
+          stage_gclient_sync() {
+            export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+            cd "$BUILD_ROOT"
+            for i in 1 2 3; do
+              extra=""
+              [ "$i" -gt 1 ] && extra="--reset --force"
+              gclient sync --no-history --nohooks $extra && return 0
+              echo "::warning::gclient sync failed (attempt $i)"
+              sleep 30
+            done
+            return 1
+          }
+          run_stage "02_gclient_sync" stage_gclient_sync
+
+          # Stage 3: apply_patches
+          stage_apply_patches() {
+            export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+            cd "$BUILD_ROOT"
+            python3 src/electron/script/apply_all_patches.py src/electron/patches/config.json
+          }
+          run_stage "03_apply_patches" stage_apply_patches
+
+          # Preinstalled OS build deps (OUTSIDE capture window per user request)
+          echo "========== PREINSTALLED OS DEPS (NOT CAPTURED) =========="
+          sudo "$BUILD_ROOT/src/build/install-build-deps.sh" \
+            --no-prompt --no-arm --no-chromeos-fonts --no-nacl --no-syms
+
+          # Stage 4: gclient runhooks
+          stage_runhooks() {
+            export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+            cd "$BUILD_ROOT"
+            gclient runhooks
+          }
+          run_stage "04_gclient_runhooks" stage_runhooks
+
+          # Stage 5: gn gen + gn check
+          stage_gn_gen() {
+            export PATH="$GITHUB_WORKSPACE/depot_tools:$PATH"
+            export CHROMIUM_BUILDTOOLS_PATH="$BUILD_ROOT/src/buildtools"
+            cd "$BUILD_ROOT/src"
+            mkdir -p out/Release
+            cat > out/Release/args.gn << EOF
+          import("//electron/build/args/release.gn")
+          override_electron_version = "${ELECTRON_VERSION}"
+          target_cpu = "x64"
+          is_debug = false
+          symbol_level = 0
+          blink_symbol_level = 0
+          v8_symbol_level = 0
+          media_use_ffmpeg = true
+          chrome_pgo_phase = 0
+          v8_builtins_profiling_log_file = ""
+          use_thin_lto = false
+          use_siso = false
+          use_sysroot = true
+          EOF
+            gn gen out/Release
+            gn check out/Release //electron:electron_lib
+          }
+          run_stage "05_gn_gen" stage_gn_gen
+
+      - name: Parse Linux capture & summarize
+        if: always() && inputs.mode == 'audit'
+        run: |
+          python3 "$BUILD_ROOT/src/electron/.github/scripts/net-audit-parse.py" \
+            --platform linux-x64 \
+            --pcap-dir "$RUNNER_TEMP/net-audit/pcaps" \
+            --out-json "$RUNNER_TEMP/net-audit/report/linux-x64.json" \
+            --out-domains "$RUNNER_TEMP/net-audit/report/allowlist-linux.txt" \
+            --out-md "$RUNNER_TEMP/net-audit/report/linux-x64.md"
+          cat "$RUNNER_TEMP/net-audit/report/linux-x64.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/net-audit/report/linux-x64.md"
+
+      # ---------------------------------------------------------------------
+      # MODE = verify: Kernel-enforced iptables + ipset + DNS allowlist for UID `builder`
+      # ---------------------------------------------------------------------
+      - name: Closed-loop verification under kernel firewall (Linux x64)
+        if: inputs.mode == 'verify'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ALLOWLIST="$BUILD_ROOT/src/electron/.github/scripts/allowlist-linux.txt"
+          test -f "$ALLOWLIST"
+          echo "=== Active Linux Allowlist ==="
+          cat "$ALLOWLIST"
+
+          # Create isolated unprivileged build user so GitHub Runner UID is unaffected.
+          sudo useradd -m -s /bin/bash builder
+          sudo chown -R builder:builder "$BUILD_ROOT"
+          sudo mkdir -p "$GITHUB_WORKSPACE/depot_tools_parent"
+          sudo chown -R builder:builder "$GITHUB_WORKSPACE/depot_tools_parent"
+          sudo -u builder git config --global core.autocrlf false
+          sudo -u builder git config --global user.name "Electron Verify"
+          sudo -u builder git config --global user.email "verify@electron.local"
+          sudo -u builder git config --global --add safe.directory '*'
+
+          # Determine upstream DNS (systemd-resolved stub or resolv.conf)
+          UPSTREAM_DNS="127.0.0.53"
+          if [ -f /run/systemd/resolve/resolv.conf ]; then
+            FIRST_NS=$(awk '/^nameserver /{print $2; exit}' /run/systemd/resolve/resolv.conf)
+            if [ -n "$FIRST_NS" ]; then UPSTREAM_DNS="$FIRST_NS"; fi
+          fi
+          echo "Upstream DNS: $UPSTREAM_DNS"
+
+          sudo ipset create allow_v4 hash:ip family inet -exist
+          DNS_LOG="$RUNNER_TEMP/net-audit/report/verify-linux-dns.jsonl"
+          sudo python3 "$BUILD_ROOT/src/electron/.github/scripts/linux-dns-enforcer.py" \
+            --host 0.0.0.0 --port 5353 --upstream "$UPSTREAM_DNS" \
+            --allowlist "$ALLOWLIST" --ipset allow_v4 --log "$DNS_LOG" &
+          DNS_PID=$!
+          sleep 1
+
+          cleanup_fw() {
+            sudo iptables -t nat -F OUTPUT 2>/dev/null || true
+            sudo iptables -F OUTPUT 2>/dev/null || true
+            sudo ip6tables -F OUTPUT 2>/dev/null || true
+            sudo kill "$DNS_PID" 2>/dev/null || true
+          }
+          trap cleanup_fw EXIT
+
+          # Install strict kernel firewall ONLY for UID `builder`:
+          # 1) Redirect all builder DNS queries (UDP/TCP 53) to our allowlist DNS on :5353
+          sudo iptables -t nat -A OUTPUT -m owner --uid-owner builder -p udp --dport 53 -j REDIRECT --to-ports 5353
+          sudo iptables -t nat -A OUTPUT -m owner --uid-owner builder -p tcp --dport 53 -j REDIRECT --to-ports 5353
+          # 2) Allow builder -> 127.0.0.1:5353 (our DNS enforcer), block direct 127.0.0.53:53
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -d 127.0.0.1/32 -p udp --dport 5353 -j ACCEPT
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -d 127.0.0.1/32 -p tcp --dport 5353 -j ACCEPT
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -d 127.0.0.53/32 -j REJECT
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -o lo -j ACCEPT
+          # 3) Allow established flows & TCP 80/443 ONLY to IPs resolved from allowlisted domains
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -p tcp -m multiport --dports 80,443 -m set --match-set allow_v4 dst -j ACCEPT
+          # 4) Log & REJECT everything else (IPv4 and IPv6)
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -j LOG --log-prefix "[BLOCKED_NET] "
+          sudo iptables -A OUTPUT -m owner --uid-owner builder -j REJECT
+          sudo ip6tables -A OUTPUT -m owner --uid-owner builder ! -o lo -j REJECT
+
+          # Firewall self-test: unlisted domain & raw IP MUST fail; allowlisted domain MUST succeed!
+          echo "=== Firewall Self-Test ==="
+          if sudo -u builder curl -fsS --max-time 5 https://example.com >/dev/null 2>&1; then
+            echo "ERROR: example.com was NOT blocked!"
+            exit 1
+          fi
+          echo "OK: example.com blocked as expected."
+          if sudo -u builder curl -fsS --max-time 5 https://1.1.1.1 >/dev/null 2>&1; then
+            echo "ERROR: raw IP 1.1.1.1 was NOT blocked!"
+            exit 1
+          fi
+          echo "OK: raw IP 1.1.1.1 blocked as expected."
+          sudo -u builder curl -fsSI --max-time 10 https://github.com >/dev/null
+          echo "OK: allowlisted github.com succeeded."
+
+          # Clear self-test log lines before real build stages
+          sudo truncate -s 0 "$DNS_LOG"
+
+          # Locate preinstalled node & python3 in PATH for builder; ensure builder can traverse them
+          NODE_BIN_DIR=$(dirname "$(which node)")
+          PY_BIN_DIR=$(dirname "$(which python3)")
+          # Ensure builder can reach BUILD_ROOT and depot_tools (avoid /home/runner 0750 traversal issues)
+          sudo chmod a+rx /home/runner /home/runner/work /home/runner/work/electron /home/runner/work/electron/electron 2>/dev/null || true
+          DEPOT_DIR="/tmp/electron-verify-depot-tools"
+          sudo rm -rf "$DEPOT_DIR"
+          sudo mkdir -p "$(dirname "$DEPOT_DIR")"
+
+          echo "=== Verify Stage 1: depot_tools ==="
+          sudo -u builder env PATH="$NODE_BIN_DIR:$PY_BIN_DIR:/usr/local/bin:/usr/bin:/bin" \
+            bash -euo pipefail -c "
+              git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git '$DEPOT_DIR'
+              '$DEPOT_DIR/update_depot_tools'
+              touch '$DEPOT_DIR/.disable_auto_update'
+              test -f '$DEPOT_DIR/python3_bin_reldir.txt'
+            "
+
+          echo "=== Verify Stage 2: gclient sync ==="
+          sudo -u builder env PATH="$DEPOT_DIR:$NODE_BIN_DIR:$PY_BIN_DIR:/usr/local/bin:/usr/bin:/bin" \
+            bash -euo pipefail -c "
+              cd '$BUILD_ROOT'
+              gclient sync --no-history --nohooks
+            "
+
+          echo "=== Verify Stage 3: apply_patches ==="
+          sudo -u builder env PATH="$DEPOT_DIR:$NODE_BIN_DIR:$PY_BIN_DIR:/usr/local/bin:/usr/bin:/bin" \
+            bash -euo pipefail -c "
+              cd '$BUILD_ROOT'
+              python3 src/electron/script/apply_all_patches.py src/electron/patches/config.json
+            "
+
+          echo "=== Preinstalled OS build deps (run as root, outside builder firewall) ==="
+          sudo "$BUILD_ROOT/src/build/install-build-deps.sh" \
+            --no-prompt --no-arm --no-chromeos-fonts --no-nacl --no-syms
+
+          echo "=== Verify Stage 4: gclient runhooks ==="
+          sudo -u builder env PATH="$DEPOT_DIR:$NODE_BIN_DIR:$PY_BIN_DIR:/usr/local/bin:/usr/bin:/bin" \
+            bash -euo pipefail -c "
+              cd '$BUILD_ROOT'
+              gclient runhooks
+            "
+
+          echo "=== Verify Stage 5: gn gen + gn check ==="
+          sudo -u builder env PATH="$DEPOT_DIR:$NODE_BIN_DIR:$PY_BIN_DIR:/usr/local/bin:/usr/bin:/bin" \
+            CHROMIUM_BUILDTOOLS_PATH="$BUILD_ROOT/src/buildtools" \
+            bash -euo pipefail -c "
+              cd '$BUILD_ROOT/src'
+              mkdir -p out/Release
+              printf '%s\n' \
+                'import(\"//electron/build/args/release.gn\")' \
+                'override_electron_version = \"${ELECTRON_VERSION}\"' \
+                'target_cpu = \"x64\"' \
+                'is_debug = false' \
+                'symbol_level = 0' \
+                'blink_symbol_level = 0' \
+                'v8_symbol_level = 0' \
+                'media_use_ffmpeg = true' \
+                'chrome_pgo_phase = 0' \
+                'v8_builtins_profiling_log_file = \"\"' \
+                'use_thin_lto = false' \
+                'use_siso = false' \
+                'use_sysroot = true' \
+                > out/Release/args.gn
+              gn gen out/Release
+              gn check out/Release //electron:electron_lib
+            "
+
+          echo "=== Verify Summary (Linux x64) ==="
+          python3 - "$DNS_LOG" << 'PY_EOF'
+          import json, sys
+          allowed, blocked = set(), set()
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+            for line in f:
+              rec = json.loads(line)
+              if rec["allowed"]:
+                allowed.add(rec["domain"])
+              else:
+                blocked.add(rec["domain"])
+          print(f"Allowed unique DNS domains hit: {len(allowed)}")
+          for d in sorted(allowed):
+            print(f"  [OK] {d}")
+          print(f"Blocked DNS domains: {len(blocked)}")
+          for d in sorted(blocked):
+            print(f"  [BLOCKED] {d}")
+          if blocked:
+            sys.exit(1)
+          PY_EOF
+          echo "Linux x64 closed-loop verification PASSED!" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: net-audit-linux-${{ inputs.mode }}
+          path: ${{ runner.temp }}/net-audit/report
+          retention-days: 7
+
+  # =========================================================================
+  # Windows x64 — Audit (pktmon DNS+TCPSYN + audit proxy) & Closed-Loop Verify
+  # =========================================================================
+  windows-x64:
+    if: inputs.windows_x64
+    name: Windows x64 (${{ inputs.mode }})
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    env:
+      TARGET_CPU: x64
+      DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+    steps:
+      - name: Configure git
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git config --global core.fscache true
+          git config --global core.preloadindex true
+          git config --global user.name "Electron Network Audit"
+          git config --global user.email "audit@electron.local"
+
+      - name: Set up Node.js 22 (preinstalled)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Checkout Electron source (preinstalled)
+        uses: actions/checkout@v4
+        with:
+          path: src/electron
+          fetch-depth: 50
+          fetch-tags: true
+
+      - name: Ensure .git/packed-refs exists
+        shell: pwsh
+        run: |
+          git -C src/electron pack-refs --all
+          test-path src\electron\.git\packed-refs
+
+      - name: Install Windows 11 SDK 10.0.28000 (preinstalled)
+        shell: pwsh
+        run: |
+          $sdkUm = "${env:ProgramFiles(x86)}\Windows Kits\10\Include\10.0.28000.0\um"
+          if (-not (Test-Path $sdkUm)) {
+            $sdkInstaller = Join-Path $env:RUNNER_TEMP 'winsdksetup.exe'
+            Invoke-WebRequest -Uri 'https://download.microsoft.com/download/38ab8f6d-3676-4860-ae84-3361308b9d7f/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe' -OutFile $sdkInstaller
+            $p = Start-Process -FilePath $sdkInstaller -ArgumentList '/features OptionId.DesktopCPPx64 OptionId.DesktopCPPx86 OptionId.DesktopCPPArm64 OptionId.WindowsDesktopDebuggers OptionId.UWPCPP OptionId.SigningTools /q /norestart /ceip off' -Wait -PassThru
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
+            Remove-Item -Force $sdkInstaller
+          }
+
+      - name: Write .gclient config
+        shell: pwsh
+        run: |
+          @"
+          solutions = [
+            {
+              "name": "src/electron",
+              "url": "https://github.com/${env:GITHUB_REPOSITORY}.git",
+              "deps_file": "DEPS",
+              "managed": False,
+              "custom_deps": {},
+              "custom_vars": {
+                "checkout_pgo_profiles": False,
+                "checkout_clang_tidy": False,
+                "use_mtime_cache": False,
+                "apply_patches": False,
+              },
+            },
+          ]
+          "@ | Set-Content -Path .gclient -Encoding ASCII
+
+      - name: Run Windows x64 ${{ inputs.mode }} (pktmon + audit/enforce proxy)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $mode = '${{ inputs.mode }}'
+          $auditRoot = Join-Path $env:RUNNER_TEMP 'net-audit'
+          $pcapDir = Join-Path $auditRoot 'pcaps'
+          $reportDir = Join-Path $auditRoot 'report'
+          New-Item -ItemType Directory -Force -Path $pcapDir, $reportDir | Out-Null
+
+          $proxyScript = Join-Path $env:GITHUB_WORKSPACE 'src\electron\.github\scripts\net-audit-proxy.py'
+          $parseScript = Join-Path $env:GITHUB_WORKSPACE 'src\electron\.github\scripts\net-audit-parse.py'
+          $allowlist   = Join-Path $env:GITHUB_WORKSPACE 'src\electron\.github\scripts\allowlist-windows.txt'
+          $proxyLog    = Join-Path $reportDir "proxy-windows-$mode.jsonl"
+          $stageFile   = Join-Path $auditRoot 'current_stage.txt'
+          Set-Content -Path $stageFile -Value 'init' -Encoding ASCII
+
+          if ($mode -eq 'verify' -and -not (Test-Path $allowlist)) {
+            Write-Error "Allowlist not found: $allowlist"
+            exit 1
+          }
+
+          # Start local pass-through / allowlist proxy (no TLS interception)
+          $proxyArgs = @($proxyScript, '--host', '127.0.0.1', '--port', '18080', '--mode', $mode, '--log', $proxyLog, '--stage-file', $stageFile)
+          if ($mode -eq 'verify') {
+            $proxyArgs += @('--allowlist', $allowlist)
+          }
+          $proxyProc = Start-Process -FilePath 'python' -ArgumentList $proxyArgs -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 2
+
+          # Self-test proxy in verify mode: example.com MUST return 403!
+          if ($mode -eq 'verify') {
+            $code = & curl.exe -s -o NUL -w '%{http_code}' -x http://127.0.0.1:18080 --max-time 5 https://example.com
+            Write-Host "Verify self-test example.com status=$code"
+            if ($code -eq '200') {
+              Write-Error "ERROR: example.com was NOT blocked by enforce proxy!"
+              exit 1
+            }
+            if (Test-Path $proxyLog) { Clear-Content $proxyLog }
+          }
+
+          # Configure proxy env vars + git proxy (does NOT affect GitHub Actions Runner daemon)
+          $env:HTTP_PROXY  = 'http://127.0.0.1:18080'
+          $env:HTTPS_PROXY = 'http://127.0.0.1:18080'
+          $env:http_proxy  = 'http://127.0.0.1:18080'
+          $env:https_proxy = 'http://127.0.0.1:18080'
+          $env:NO_PROXY    = 'localhost,127.0.0.1'
+          $env:no_proxy    = 'localhost,127.0.0.1'
+          git config --global http.proxy 'http://127.0.0.1:18080'
+          git config --global https.proxy 'http://127.0.0.1:18080'
+
+          # Configure pktmon filters (DNS port 53 + all TCP SYN on any port -> tiny pcapng, catches proxy bypasses too!)
+          pktmon stop 2>$null | Out-Null
+          pktmon filter remove 2>$null | Out-Null
+          pktmon filter add DNS_UDP -t UDP -p 53 | Out-Null
+          pktmon filter add DNS_TCP -t TCP -p 53 | Out-Null
+          pktmon filter add TCP_SYN -t TCP SYN | Out-Null
+
+          function Invoke-AuditedStage {
+            param([string]$StageName, [scriptblock]$Body)
+            Write-Host "========== STAGE: $StageName =========="
+            Set-Content -Path $stageFile -Value $StageName -Encoding ASCII
+            $etlPath = Join-Path $pcapDir "$StageName.etl"
+            $pcapPath = Join-Path $pcapDir "$StageName.pcapng"
+            pktmon start --capture --pkt-size 512 --comp nics --file-name $etlPath | Out-Null
+            $stageErr = $null
+            try {
+              & $Body
+              if ($LASTEXITCODE -ne 0) { throw "Stage $StageName exited with code $LASTEXITCODE" }
+            } catch {
+              $stageErr = $_
+            } finally {
+              pktmon stop | Out-Null
+              if (Test-Path $etlPath) {
+                pktmon etl2pcap $etlPath --out $pcapPath | Out-Null
+                Remove-Item -Force $etlPath -ErrorAction SilentlyContinue
+                if (Test-Path $pcapPath) {
+                  $sz = [math]::Round((Get-Item $pcapPath).Length / 1KB, 1)
+                  Write-Host "Captured $pcapPath (${sz} KB)"
+                }
+              }
+            }
+            if ($stageErr) { throw $stageErr }
+          }
+
+          $buildFailed = $false
+          try {
+            Invoke-AuditedStage '01_depot_tools' {
+              & curl.exe -fSL -o 'depot_tools.zip' 'https://storage.googleapis.com/chrome-infra/depot_tools.zip'
+              if ($LASTEXITCODE -ne 0) { throw "curl depot_tools.zip failed ($LASTEXITCODE)" }
+              Expand-Archive -Path 'depot_tools.zip' -DestinationPath 'depot_tools' -Force
+              Remove-Item -Force 'depot_tools.zip'
+              cmd /c "cd /d `"$env:GITHUB_WORKSPACE\depot_tools`" && call update_depot_tools.bat"
+              if ($LASTEXITCODE -ne 0) { throw "update_depot_tools.bat failed ($LASTEXITCODE)" }
+            }
+
+            Invoke-AuditedStage '02_gclient_sync' {
+              $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
+              $ok = $false
+              for ($attempt = 1; $attempt -le 3; $attempt++) {
+                $syncArgs = @('sync', '--no-history', '--nohooks')
+                if ($attempt -gt 1) { $syncArgs += @('--reset', '--force') }
+                & gclient.bat @syncArgs
+                if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+                if ($attempt -lt 3) { Start-Sleep -Seconds 30 }
+              }
+              if (-not $ok) { throw "gclient sync failed after 3 attempts" }
+            }
+
+            Invoke-AuditedStage '03_apply_patches' {
+              $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
+              & python3.bat src/electron/script/apply_all_patches.py src/electron/patches/config.json
+              if ($LASTEXITCODE -ne 0) { throw "apply_all_patches.py failed ($LASTEXITCODE)" }
+            }
+
+            Invoke-AuditedStage '04_gclient_runhooks' {
+              $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
+              & gclient.bat runhooks
+              if ($LASTEXITCODE -ne 0) { throw "gclient runhooks failed ($LASTEXITCODE)" }
+            }
+
+            Invoke-AuditedStage '05_gn_gen' {
+              $env:PATH = "$env:GITHUB_WORKSPACE\depot_tools;$env:PATH"
+              $env:CHROMIUM_BUILDTOOLS_PATH = "$env:GITHUB_WORKSPACE\src\buildtools"
+              Push-Location src
+              try {
+                New-Item -ItemType Directory -Force -Path out\Release | Out-Null
+                @(
+                  'import("//electron/build/args/release.gn")',
+                  "override_electron_version = `"$($env:ELECTRON_VERSION)`"",
+                  'target_cpu = "x64"',
+                  'is_debug = false',
+                  'symbol_level = 0',
+                  'blink_symbol_level = 0',
+                  'v8_symbol_level = 0',
+                  'media_use_ffmpeg = true',
+                  'chrome_pgo_phase = 0',
+                  'v8_builtins_profiling_log_file = ""',
+                  'use_thin_lto = false',
+                  'use_siso = false'
+                ) | Set-Content -Path out\Release\args.gn -Encoding ASCII
+                & gn.bat gen out/Release
+                if ($LASTEXITCODE -ne 0) { throw "gn gen failed ($LASTEXITCODE)" }
+                & gn.bat check out/Release //electron:electron_lib
+                if ($LASTEXITCODE -ne 0) { throw "gn check failed ($LASTEXITCODE)" }
+              } finally {
+                Pop-Location
+              }
+            }
+          } catch {
+            Write-Host "::error::$($_.Exception.Message)"
+            $buildFailed = $true
+          } finally {
+            pktmon filter remove 2>$null | Out-Null
+            if ($proxyProc -and -not $proxyProc.HasExited) {
+              Stop-Process -Id $proxyProc.Id -Force -ErrorAction SilentlyContinue
+            }
+            git config --global --unset http.proxy 2>$null
+            git config --global --unset https.proxy 2>$null
+          }
+
+          $outJson = Join-Path $reportDir "windows-x64-$mode.json"
+          $outDom  = Join-Path $reportDir "allowlist-windows-$mode.txt"
+          $outMd   = Join-Path $reportDir "windows-x64-$mode.md"
+          & python $parseScript --platform "windows-x64-$mode" --pcap-dir $pcapDir --proxy-log $proxyLog --out-json $outJson --out-domains $outDom --out-md $outMd
+          Get-Content $outMd | Add-Content $env:GITHUB_STEP_SUMMARY
+          Get-Content $outMd
+
+          if ($mode -eq 'verify') {
+            # Verify 0 blocked proxy events AND 0 non-allowlisted build domains bypassed proxy via pktmon!
+            $verifyCode = @"
+          import fnmatch, json, sys
+          allow_exact, allow_wc = set(), []
+          with open(sys.argv[1], 'r', encoding='utf-8') as f:
+              for raw in f:
+                  s = raw.split('#', 1)[0].strip().lower().rstrip('.')
+                  if not s: continue
+                  (allow_wc.append(s) if '*' in s else allow_exact.add(s))
+          def ok(d):
+              return d in allow_exact or any(fnmatch.fnmatchcase(d, p) for p in allow_wc)
+          rep = json.load(open(sys.argv[2], 'r', encoding='utf-8'))
+          blocked = rep.get('blocked_proxy_events', [])
+          escaped = [e for e in rep.get('build_domains', []) if not ok(e['domain'])]
+          print(f'Verify Windows x64: blocked_proxy={len(blocked)}, escaped_non_allowlist={len(escaped)}')
+          for b in blocked: print('  [BLOCKED PROXY]', b)
+          for e in escaped: print('  [ESCAPED]', e['domain'], e['stages'], e['sources'])
+          if blocked or escaped:
+              sys.exit(1)
+          "@
+            $verifyCode | & python - $allowlist $outJson
+            if ($LASTEXITCODE -ne 0) { $buildFailed = $true }
+          }
+
+          if ($buildFailed) { exit 1 }
+
+      - name: Upload Windows audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: net-audit-windows-${{ inputs.mode }}
+          path: ${{ runner.temp }}/net-audit/report
+          retention-days: 7
